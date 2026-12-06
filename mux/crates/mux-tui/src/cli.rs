@@ -1428,6 +1428,7 @@ fn build_answer(flags: &FlagMap) -> Result<Value, UsageError> {
     };
     let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
     value["bytes"] = json!(encoded);
+    value["origin"] = json!("operator-hatch");
     Ok(value)
 }
 
@@ -4155,6 +4156,7 @@ mod tests {
             built["bytes"],
             json!(base64::engine::general_purpose::STANDARD.encode(b"\x1b[B"))
         );
+        assert_eq!(built["origin"], json!("operator-hatch"));
         assert!(built.get("surface").is_none());
 
         let ans_surface = parse_ok(&["answer", "--surface", "5", "enter"]);
@@ -4164,6 +4166,7 @@ mod tests {
             built["bytes"],
             json!(base64::engine::general_purpose::STANDARD.encode(b"\r"))
         );
+        assert_eq!(built["origin"], json!("operator-hatch"));
 
         let ans_ctrl_c = parse_ok(&["answer", "ctrl-c"]);
         let built = (ans_ctrl_c.verb.build)(&ans_ctrl_c.flags).unwrap();
@@ -4171,6 +4174,7 @@ mod tests {
             built["bytes"],
             json!(base64::engine::general_purpose::STANDARD.encode(b"\x03"))
         );
+        assert_eq!(built["origin"], json!("operator-hatch"));
 
         let ans_digit = parse_ok(&["answer", "2"]);
         let built = (ans_digit.verb.build)(&ans_digit.flags).unwrap();
@@ -4178,10 +4182,12 @@ mod tests {
             built["bytes"],
             json!(base64::engine::general_purpose::STANDARD.encode(b"2"))
         );
+        assert_eq!(built["origin"], json!("operator-hatch"));
 
         let wb = parse_ok(&["write-bytes", "--bytes", "aGVsbG8="]);
         let built = (wb.verb.build)(&wb.flags).unwrap();
         assert_eq!(built["bytes"], json!("aGVsbG8="));
+        assert!(built.get("origin").is_none());
     }
 
     /// Issue #140 AC3: without the new `detections` map the

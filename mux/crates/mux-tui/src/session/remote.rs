@@ -484,7 +484,7 @@ impl RemoteSession {
 
     pub fn send_bytes(&self, surface: SurfaceId, bytes: &[u8]) {
         let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
-        if self.request(json!({"cmd": "write-bytes", "surface": surface, "bytes": encoded})).is_err() {
+        if self.request(write_bytes_request(surface, &encoded)).is_err() {
             let _ = self.request(json!({"cmd": "send", "surface": surface, "bytes": encoded, "force": true}));
         }
     }
@@ -653,6 +653,15 @@ fn browser_source_from_tree(tree: &TreeView, id: SurfaceId) -> Option<BrowserSou
         .and_then(|tab| tab.browser_source)
 }
 
+fn write_bytes_request(surface: SurfaceId, encoded: &str) -> Value {
+    json!({
+        "cmd": "write-bytes",
+        "surface": surface,
+        "bytes": encoded,
+        "origin": "operator-hatch",
+    })
+}
+
 fn hex_color(color: Rgb) -> String {
     format!("#{:02x}{:02x}{:02x}", color.r, color.g, color.b)
 }
@@ -783,5 +792,14 @@ mod tests {
         mirror.vt_write(prompt);
 
         assert_eq!(mirror.plain_text().unwrap(), server_text);
+    }
+
+    #[test]
+    fn write_bytes_request_attests_operator_hatch_origin() {
+        let req = write_bytes_request(7, "aGVsbG8=");
+        assert_eq!(req["cmd"], json!("write-bytes"));
+        assert_eq!(req["surface"], json!(7));
+        assert_eq!(req["bytes"], json!("aGVsbG8="));
+        assert_eq!(req["origin"], json!("operator-hatch"));
     }
 }

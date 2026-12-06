@@ -436,12 +436,14 @@ enum Command {
     /// Bypasses the #93 blocked-send gate. If `surface` is omitted, targets the focused pane.
     ///
     /// PR #127 review: `origin` is audit attestation, NOT a permission
-    /// check. `origin = "operator-hatch"` claims the write came from the
-    /// operator's own answer hatch; the daemon then verifies the peer
+    /// check. When a write actually bypasses a `Blocked` surface,
+    /// `origin = "operator-hatch"` causes the daemon to verify the peer
     /// credential uid against the daemon owner uid (the same check
-    /// connection-level `peer_auth` performs) and logs an attested audit
-    /// line. Any other — or absent — origin is still allowed, but logged
-    /// as `bypass-origin-unattested`. The call is never refused here.
+    /// connection-level `peer_auth` performs) and log an attested audit
+    /// line; any other — or absent — origin is still allowed, but logged
+    /// as `bypass-origin-unattested`. Writes to non-blocked surfaces (such
+    /// as normal interactive typing) are not bypassing the gate and do not
+    /// emit a bypass audit line. The call is never refused here.
     #[serde(alias = "answer")]
     WriteBytes {
         #[serde(default)]
@@ -2177,32 +2179,6 @@ fn handle_command(
             }
         }
         Command::WriteBytes { surface, bytes, origin } => {
-            // PR #127 review: audit trail for the un-gated write path.
-            // Attestation only — the call is never refused here, so the
-            // pre-existing bypass behaviour (and its lifecycle test) is
-            // unchanged. A peer that claims `operator-hatch` gets its
-            // peer credential uid re-verified against the daemon owner
-            // uid, reusing the same decision `peer_auth` applies at
-            // connection acceptance; everything else is logged as
-            // unattested so the audit line cannot be forged by omission.
-            let attested_peer = peer_uid.filter(|uid| {
-                matches!(
-                    platform::peer_auth_decision(
-                        Ok(*uid),
-                        platform::daemon_uid(),
-                        platform::transport_supports_peer_creds(),
-                    ),
-                    platform::PeerAuthDecision::Accept
-                )
-            });
-            match (origin.as_deref(), attested_peer) {
-                (Some("operator-hatch"), Some(uid)) => {
-                    eprintln!("mtyx: write-bytes bypass invoked by peer uid={uid} (operator-hatch)");
-                }
-                _ => {
-                    eprintln!("mtyx: warning: write-bytes bypass-origin-unattested");
-                }
-            }
             let surface = match surface {
                 Some(id) => get_surface(mux, id)?,
                 None => mux
@@ -2211,6 +2187,41 @@ fn handle_command(
             };
             require_pty(&surface)?;
             let raw = base64::engine::general_purpose::STANDARD.decode(bytes)?;
+
+            // PR #127 review: audit trail for bypassing the #93 blocked-send
+            // gate. Attestation only — the call is never refused here, so the
+            // pre-existing bypass behaviour (and its lifecycle test) is
+            // unchanged. Only emit an audit line when the target surface is
+            // actually `Blocked` so normal interactive typing on unblocked
+            // panes does not spam daemon stderr.
+            //
+            // Fast path: an explicit `agent_report()` (hooks / OSC / cached
+            // detection) settles blocked state with a single lock. When no
+            // report exists, skip the expensive screen/pattern scan for
+            // `operator-hatch` callers (the per-keystroke TUI hot path) so
+            // plain-shell typing stays scan-free, while unattested callers
+            // still fall back to `effective_agent_state`.
+            let surface_blocked = match surface.agent_report() {
+                Some(report) => report.state == crate::AgentState::Blocked,
+                None if origin.as_deref() == Some("operator-hatch") => false,
+                None => mux.effective_agent_state(&surface).0 == crate::AgentState::Blocked,
+            };
+            match classify_write_bytes_audit(
+                surface_blocked,
+                origin.as_deref(),
+                peer_uid,
+                platform::daemon_uid(),
+                platform::transport_supports_peer_creds(),
+            ) {
+                WriteBytesAudit::NotBypassed => {}
+                WriteBytesAudit::Attested { uid } => {
+                    eprintln!("mtyx: write-bytes bypass invoked by peer uid={uid} (operator-hatch)");
+                }
+                WriteBytesAudit::Unattested => {
+                    eprintln!("mtyx: warning: write-bytes bypass-origin-unattested");
+                }
+            }
+
             surface.write_bytes(&raw)?;
             Ok(json!({}))
         }
@@ -3264,6 +3275,42 @@ fn handle_command(
     }
 }
 
+/// Outcome of the PR #127 audit check for [`Command::WriteBytes`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriteBytesAudit {
+    /// Target surface is not in `AgentState::Blocked`, so no #93 gate
+    /// was bypassed — stay silent on stderr.
+    NotBypassed,
+    /// Target surface is blocked and the caller presented
+    /// `origin = "operator-hatch"` over a peer-credential-attested socket.
+    Attested { uid: u32 },
+    /// Target surface is blocked and the caller omitted/mismatched `origin`
+    /// or peer credentials could not be attested.
+    Unattested,
+}
+
+fn classify_write_bytes_audit(
+    surface_blocked: bool,
+    origin: Option<&str>,
+    peer_uid: Option<u32>,
+    daemon_uid: Option<u32>,
+    transport_supports_peer_creds: bool,
+) -> WriteBytesAudit {
+    if !surface_blocked {
+        return WriteBytesAudit::NotBypassed;
+    }
+    let attested_peer = peer_uid.filter(|uid| {
+        matches!(
+            platform::peer_auth_decision(Ok(*uid), daemon_uid, transport_supports_peer_creds),
+            platform::PeerAuthDecision::Accept
+        )
+    });
+    match (origin, attested_peer) {
+        (Some("operator-hatch"), Some(uid)) => WriteBytesAudit::Attested { uid },
+        _ => WriteBytesAudit::Unattested,
+    }
+}
+
 /// Remove the socket file and pid file (call on clean shutdown).
 pub fn cleanup(path: &Path) {
     let _ = std::fs::remove_file(path);
@@ -3694,5 +3741,63 @@ mod tests {
         assert!(!dir_owned_by_us(&link_dir), "symlinked directory must not pass ownership check");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn write_bytes_audit_silent_when_surface_not_blocked() {
+        assert_eq!(
+            classify_write_bytes_audit(false, None, None, Some(501), true),
+            WriteBytesAudit::NotBypassed
+        );
+        assert_eq!(
+            classify_write_bytes_audit(false, Some("operator-hatch"), Some(501), Some(501), true),
+            WriteBytesAudit::NotBypassed
+        );
+        assert_eq!(
+            classify_write_bytes_audit(false, Some("operator-hatch"), None, None, false),
+            WriteBytesAudit::NotBypassed
+        );
+    }
+
+    #[test]
+    fn write_bytes_audit_attested_operator_hatch_on_blocked_surface() {
+        assert_eq!(
+            classify_write_bytes_audit(true, Some("operator-hatch"), Some(501), Some(501), true),
+            WriteBytesAudit::Attested { uid: 501 }
+        );
+        // Root peer is also accepted by peer_auth_decision.
+        assert_eq!(
+            classify_write_bytes_audit(true, Some("operator-hatch"), Some(0), Some(501), true),
+            WriteBytesAudit::Attested { uid: 0 }
+        );
+    }
+
+    #[test]
+    fn write_bytes_audit_unattested_on_blocked_surface() {
+        // Missing origin.
+        assert_eq!(
+            classify_write_bytes_audit(true, None, Some(501), Some(501), true),
+            WriteBytesAudit::Unattested
+        );
+        // Unknown origin.
+        assert_eq!(
+            classify_write_bytes_audit(true, Some("other"), Some(501), Some(501), true),
+            WriteBytesAudit::Unattested
+        );
+        // Foreign uid cannot attest even if claiming operator-hatch.
+        assert_eq!(
+            classify_write_bytes_audit(true, Some("operator-hatch"), Some(999), Some(501), true),
+            WriteBytesAudit::Unattested
+        );
+        // Transport without peer creds cannot attest.
+        assert_eq!(
+            classify_write_bytes_audit(true, Some("operator-hatch"), Some(501), Some(501), false),
+            WriteBytesAudit::Unattested
+        );
+        // Missing peer uid cannot attest.
+        assert_eq!(
+            classify_write_bytes_audit(true, Some("operator-hatch"), None, Some(501), true),
+            WriteBytesAudit::Unattested
+        );
     }
 }

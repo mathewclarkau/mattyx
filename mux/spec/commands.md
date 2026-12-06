@@ -324,6 +324,7 @@ Params:
 | --------- | --------- | ---------------- | ------------------------------------------------------ |
 | `surface` | `Id`      | default null     | When omitted, targets the session's active surface     |
 | `bytes`   | `Base64`  | required         | Standard base64-encoded raw bytes to write to the PTY |
+| `origin`  | `String`  | default null     | Optional audit attestation (`"operator-hatch"` for TUI attach / `answer`); logged only when bypassing a `Blocked` surface |
 
 Result:
 
