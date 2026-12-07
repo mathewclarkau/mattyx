@@ -68,6 +68,25 @@ pub struct SurfaceOptions {
     /// a local child process (see `remote_pty.rs`). Per-spawn, not part
     /// of a `Mux`'s default template.
     pub remote: Option<crate::remote_pty::RemoteSpec>,
+    /// Issue #215: an explicit pty source. When set, [`Surface::spawn`]
+    /// opens its pty pair through this transport instead of the kernel
+    /// (`remote` is ignored). Production code never sets it — the only
+    /// implementor is the in-memory `pipe_pty::PipeTransport`, which lets
+    /// the structural/layout/persist test families run without `openpty`.
+    pub transport: Option<Arc<dyn PtyTransport>>,
+}
+
+/// Where a [`Surface`] gets its pty pair from (issue #215).
+///
+/// The pair is the transport: everything a surface does with a pty goes
+/// through `portable_pty`'s `MasterPty`/`SlavePty`/`Child`/`ChildKiller`,
+/// which `remote_pty.rs` already implements over SSH. The production
+/// default is `SurfaceOptions::transport == None`, which opens a kernel
+/// pty exactly as before; a `PtyTransport` is how a test hands the
+/// surface a pair backed by something else.
+pub trait PtyTransport: std::fmt::Debug + Send + Sync {
+    /// Open one pty pair at `size` (mirrors `portable_pty::PtySystem::openpty`).
+    fn open(&self, size: PtySize) -> anyhow::Result<portable_pty::PtyPair>;
 }
 
 /// Default headless VT geometry (issue #99): the size a surface spawns
@@ -133,6 +152,7 @@ impl Default for SurfaceOptions {
             browser_max_capture_megapixels: 2.0,
             browser_capture_scale: None,
             remote: None,
+            transport: None,
         }
     }
 }
@@ -509,10 +529,12 @@ impl Surface {
         mux: Weak<Mux>,
     ) -> anyhow::Result<Arc<Surface>> {
         let size = PtySize { rows: opts.rows, cols: opts.cols, pixel_width: 0, pixel_height: 0 };
-        let pty = match &opts.remote {
-            Some(spec) => crate::remote_pty::open_remote_pty(spec, size)
+        let pty = match (&opts.transport, &opts.remote) {
+            // Issue #215: an explicit transport (test infra) replaces the kernel pty.
+            (Some(transport), _) => transport.open(size).context("opening transport pty")?,
+            (None, Some(spec)) => crate::remote_pty::open_remote_pty(spec, size)
                 .with_context(|| format!("opening remote pty for {spec:?}"))?,
-            None => native_pty_system()
+            (None, None) => native_pty_system()
                 .openpty(size)
                 .context("opening local pty (check /dev/ptmx and devpts mount)")?,
         };

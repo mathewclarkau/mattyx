@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use ghostty_vt::RenderState;
 use mux_core::platform::transport;
 use mux_core::{
-    AgentState, AgentStateSource, AttachFrame, DefaultColors, Mux, MuxEvent, Rgb, SplitDir,
-    SurfaceOptions,
+    AgentState, AgentStateSource, AttachFrame, DefaultColors, Mux, MuxEvent, PipeTransport, Rgb,
+    SplitDir, SurfaceOptions,
 };
 
 fn wait_for<T>(mut f: impl FnMut() -> Option<T>, timeout: Duration) -> Option<T> {
@@ -28,6 +28,15 @@ fn shell_opts(script: &str) -> SurfaceOptions {
         command: Some(vec!["/bin/sh".to_string(), "-c".to_string(), script.to_string()]),
         ..Default::default()
     }
+}
+
+/// Issue #215: a `Mux` whose surfaces spawn PTY-free, for the structural,
+/// layout and persistence families below — they need surfaces in the tree
+/// and nothing from a child process, so no kernel pty is opened for them.
+/// Tests that assert on real PTY behaviour (echo, child exit, process
+/// trees, attach byte streams, env reaching a child) keep `shell_opts`.
+fn pipe_mux(session: impl Into<String>, opts: SurfaceOptions) -> std::sync::Arc<Mux> {
+    Mux::new(session, PipeTransport::new().options(opts))
 }
 
 fn unique_session(prefix: &str) -> String {
@@ -209,7 +218,7 @@ fn osc9_notification_from_real_pty_output_sets_detected_agent_state() {
 
 #[test]
 fn surface_resize_reports_whether_the_size_changed() {
-    let mux = Mux::new(unique_session("test-resize-bool"), shell_opts("sleep 30"));
+    let mux = pipe_mux(unique_session("test-resize-bool"), SurfaceOptions::default());
     let surface = mux.new_workspace(None, Some((80, 24))).unwrap();
 
     assert!(!surface.resize(80, 24));
@@ -238,18 +247,13 @@ fn headless_spawn_uses_default_geometry_and_attach_resize_still_works() {
         .unwrap_or((120, 40));
 
     // Default: no size passed down the spawn path.
-    let mux = Mux::new(unique_session("test-headless-geometry"), shell_opts("sleep 30"));
+    let mux = pipe_mux(unique_session("test-headless-geometry"), SurfaceOptions::default());
     let surface = mux.new_workspace(None, None).unwrap();
     assert_eq!(surface.size(), expected, "headless default geometry");
 
     // Override: explicit geometry yields exactly that size.
-    let opts = SurfaceOptions {
-        command: Some(vec!["/bin/cat".to_string()]),
-        cols: 100,
-        rows: 30,
-        ..Default::default()
-    };
-    let mux2 = Mux::new(unique_session("test-headless-geometry-override"), opts);
+    let opts = SurfaceOptions { cols: 100, rows: 30, ..Default::default() };
+    let mux2 = pipe_mux(unique_session("test-headless-geometry-override"), opts);
     let surface2 = mux2.new_workspace(None, None).unwrap();
     assert_eq!(surface2.size(), (100, 30), "explicit vt_size override");
 
@@ -290,9 +294,11 @@ fn surface_exit_reaps_tree_and_emits_event() {
 #[test]
 fn control_socket_round_trip() {
     isolate_runtime_dir();
-    let mux =
-        Mux::new(unique_session("test-sock"), shell_opts("printf 'socket-check\\n'; sleep 30"));
+    let pipes = PipeTransport::new();
+    let mux = Mux::new(unique_session("test-sock"), pipes.options(SurfaceOptions::default()));
     let surface = mux.new_workspace(None, None).unwrap();
+    // The marker the stub shell used to print, fed from the test instead.
+    pipes.pipe(surface.id).unwrap().feed(b"socket-check\r\n");
 
     let sock_path = mux_core::server::serve(mux.clone(), None).unwrap();
     let stream = connect(&sock_path);
@@ -581,7 +587,7 @@ fn send_shell_sanitises_text_and_raw_passes_through() {
 #[test]
 fn control_socket_broadcasts_surface_resized_once_per_changed_size() {
     isolate_runtime_dir();
-    let mux = Mux::new(unique_session("test-resize-event"), shell_opts("sleep 30"));
+    let mux = pipe_mux(unique_session("test-resize-event"), SurfaceOptions::default());
     let surface = mux.new_workspace(None, Some((80, 24))).unwrap();
 
     let sock_path = mux_core::server::serve(mux.clone(), None).unwrap();
@@ -657,8 +663,7 @@ fn control_socket_broadcasts_surface_resized_once_per_changed_size() {
 
 #[test]
 fn default_colors_apply_to_existing_and_future_surfaces() {
-    let opts = SurfaceOptions { command: Some(vec!["/bin/cat".to_string()]), ..Default::default() };
-    let mux = Mux::new("test-default-colors", opts);
+    let mux = pipe_mux("test-default-colors", SurfaceOptions::default());
     let first = mux.new_workspace(None, None).unwrap();
 
     let colors = DefaultColors {
@@ -804,8 +809,7 @@ fn attach_stream_orders_resize_between_output_frames() {
 fn new_tab_on_empty_headless_session_creates_workspace() {
     // A headless session receives new-tab before any workspace exists;
     // it must create a workspace around the new tab instead of panicking.
-    let opts = SurfaceOptions { command: Some(vec!["/bin/cat".to_string()]), ..Default::default() };
-    let mux = Mux::new("test-headless", opts);
+    let mux = pipe_mux("test-headless", SurfaceOptions::default());
     let surface = mux.new_tab(None, None, None).unwrap();
     mux.with_state(|s| {
         assert_eq!(s.workspaces.len(), 1);
@@ -827,8 +831,7 @@ fn new_tab_on_empty_session_honours_cwd() {
     // hard-coded None), landing the child in $HOME — the exact factory case of
     // a fresh throwaway headless session (`agent start --cwd <dir>` as the
     // first command).
-    let opts = SurfaceOptions { command: Some(vec!["/bin/cat".to_string()]), ..Default::default() };
-    let mux = Mux::new("test-headless-cwd", opts);
+    let mux = pipe_mux("test-headless-cwd", SurfaceOptions::default());
     let surface = mux.new_tab(None, Some("/tmp".to_string()), None).unwrap();
     assert_eq!(surface.cwd().as_deref(), Some("/tmp"));
     mux.close_surface(surface.id);
@@ -869,7 +872,7 @@ fn session_persists_layout_and_cwd_across_simulated_restart() {
     const TAB_NAME: &str = "restored-tab";
 
     {
-        let mux = Mux::new(session.clone(), shell_opts("sleep 30"));
+        let mux = pipe_mux(session.clone(), SurfaceOptions::default());
         mux.enable_persistence();
 
         let surface0 = mux.new_workspace(Some(WS_NAME.to_string()), None).unwrap();
@@ -898,7 +901,7 @@ fn session_persists_layout_and_cwd_across_simulated_restart() {
 
     // A fresh Mux for the same session name simulates the daemon
     // restarting: nothing here is shared with the instance above.
-    let mux2 = Mux::new(session.clone(), shell_opts("sleep 30"));
+    let mux2 = pipe_mux(session.clone(), SurfaceOptions::default());
     mux2.restore_session();
 
     let ws_name = mux2.with_state(|s| s.workspaces[0].name.clone());
@@ -943,7 +946,7 @@ fn snapshot_file_is_0600_and_dir_is_0700() {
 
     let session = unique_session("persist-perms");
     {
-        let mux = Mux::new(session.clone(), shell_opts("sleep 30"));
+        let mux = pipe_mux(session.clone(), SurfaceOptions::default());
         mux.enable_persistence();
         mux.new_workspace(Some("perms-ws".to_string()), None).unwrap();
         mux.shutdown(); // writes a final, guaranteed snapshot
@@ -975,7 +978,7 @@ fn restored_daemon_rejects_world_readable_state() {
 
     let session = unique_session("persist-0777");
     {
-        let mux = Mux::new(session.clone(), shell_opts("sleep 30"));
+        let mux = pipe_mux(session.clone(), SurfaceOptions::default());
         mux.enable_persistence();
         mux.new_workspace(Some("world-readable-ws".to_string()), None).unwrap();
         mux.shutdown();
@@ -985,7 +988,7 @@ fn restored_daemon_rejects_world_readable_state() {
     assert!(path.exists());
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o777)).unwrap();
 
-    let mux2 = Mux::new(session.clone(), shell_opts("sleep 30"));
+    let mux2 = pipe_mux(session.clone(), SurfaceOptions::default());
     mux2.restore_session();
     mux2.with_state(|s| {
         assert_eq!(s.workspaces.len(), 0, "0777 snapshot must not be restored");

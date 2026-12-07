@@ -3628,19 +3628,13 @@ mod tests {
         use crate::{Mux, SurfaceOptions};
         use std::sync::OnceLock;
 
-        // One shared daemon: SurfaceOptions spawns a quiet long-lived child
-        // (unix `/bin/cat`, Windows PowerShell sleep; issue #129) so no
-        // user shell is involved; OSC 7 never fires, so the pane cwd is
-        // the spawn cwd. That is exactly what the worktree resolution uses.
+        // One shared daemon, PTY-free (issue #215): no user shell or other
+        // child is involved and nothing is written to the pane, so OSC 7
+        // never fires and the pane cwd is the spawn cwd. That is exactly
+        // what the worktree resolution uses.
         static MUX: OnceLock<Arc<Mux>> = OnceLock::new();
         let mux = MUX.get_or_init(|| {
-            Mux::new(
-                "wt-wire",
-                SurfaceOptions {
-                    command: Some(crate::test_spawn::idle_child_argv()),
-                    ..Default::default()
-                },
-            )
+            Mux::new("wt-wire", crate::PipeTransport::new().options(SurfaceOptions::default()))
         });
         let dir = temp_git_repo("wire");
         let sock = dir.join("wt.sock");

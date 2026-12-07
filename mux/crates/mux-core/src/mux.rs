@@ -3244,9 +3244,17 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
+    /// A mux whose surfaces spawn PTY-free (issue #215): the structural
+    /// tests below only need surfaces in the tree, and a kernel pty plus a
+    /// real child per test bought nothing they assert on.
     fn test_mux() -> Arc<Mux> {
-        // A child that stays alive without doing anything. Unix is
-        // `/bin/cat`; Windows cannot spawn that path (issue #129).
+        Mux::new("test", crate::PipeTransport::new().options(SurfaceOptions::default()))
+    }
+
+    /// A real pty running a child that stays alive without doing anything.
+    /// Unix is `/bin/cat`; Windows cannot spawn that path (issue #129). For
+    /// the few tests that prove something about the spawned process itself.
+    fn real_pty_mux() -> Arc<Mux> {
         let opts = SurfaceOptions {
             command: Some(crate::test_spawn::idle_child_argv()),
             ..Default::default()
@@ -4445,7 +4453,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn apply_layout_spawns_recorded_argv_and_env() {
-        let mux = test_mux();
+        let mux = real_pty_mux();
         let tab = LayoutTab::Pty {
             name: Some("worker-9".into()),
             cwd: None,
@@ -4529,7 +4537,7 @@ mod tests {
         use crate::agent_detect::{Confidence, PatternKind};
         use std::time::{Duration, Instant};
 
-        let mux = test_mux();
+        let mux = real_pty_mux();
         mux.new_workspace(None, None).unwrap();
         let surface_id = mux.with_state(|s| {
             let pane = s.workspaces[0].screens[0].active_pane;
