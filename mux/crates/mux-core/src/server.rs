@@ -2693,14 +2693,13 @@ fn handle_command(
             };
             let surface = get_surface(mux, surface_id)?;
             require_pty(&surface)?;
-            // Liveness by transport: a real-PTY child has a pid, so the
-            // zombie-aware probe is authoritative. A PipeTransport child
-            // (test harness, no OS pid) is live unless the reader thread
-            // observed exit/EOF (`Surface::is_dead`). Without the None arm
-            // a pipe-backed pane would always read "dead" and respawn would
-            // never refuse it (found by the merged-state gate, PR #228).
+            // Liveness by authority, not by OS probe: the daemon's reaper
+            // thread records the direct child's exit (`child_exited`) —
+            // immune to pid reuse (macOS) and to non-Linux zombie
+            // blindness. PipeTransport children (no OS pid) fall back to
+            // the reader thread's EOF flag (`is_dead`).
             let live = match surface.child_pid() {
-                Some(pid) => crate::process::is_alive(pid),
+                Some(_) => !surface.child_exited(),
                 None => !surface.is_dead(),
             };
             if live && !force.unwrap_or(false) {

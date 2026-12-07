@@ -388,6 +388,12 @@ pub struct PtySurface {
     /// otherwise outlive a single-pid SIGHUP from ChildKiller.
     child_pid: Option<u32>,
     dead: AtomicBool,
+    /// Set by the child-reaper thread once `Child::wait` returns — the
+    /// daemon's own, authoritative record that the direct child exited.
+    /// OS pid probes (kill(pid,0)) can read stale-alive after a fast pid
+    /// reuse (macOS recycles aggressively) or an unreaped zombie on
+    /// platforms without /proc; this flag cannot.
+    child_exited: AtomicBool,
     /// Issue #217: set by [`Surface::seal`] the moment the surface's
     /// teardown starts — every `Mux` close/reap/shutdown path seals (and
     /// `kill` begins with it). Once set, `agent_report()` stays `None` and
@@ -666,6 +672,7 @@ impl Surface {
             killer: Mutex::new(killer),
             child_pid,
             dead: AtomicBool::new(false),
+            child_exited: AtomicBool::new(false),
             dirty: AtomicBool::new(false),
             output_epoch: AtomicU64::new(0),
             output_lock: Mutex::new(()),
@@ -826,8 +833,15 @@ impl Surface {
         })?;
 
         // Child reaper: avoid zombies; the reader thread handles EOF.
+        // Also records the exit on the surface: `child_exited` is the
+        // liveness authority for respawn's force-gate (OS pid probes go
+        // stale on pid reuse / non-Linux zombie blindness).
+        let reaper_surface = Arc::clone(&surface);
         std::thread::Builder::new().name(format!("surface-{id}-wait")).spawn(move || {
             let _ = child.wait();
+            if let Surface::Pty(p) = &*reaper_surface {
+                p.child_exited.store(true, Ordering::Release);
+            }
         })?;
 
         Ok(surface)
@@ -1234,6 +1248,18 @@ impl Surface {
         match self {
             Surface::Pty(pty) => pty.dead.load(Ordering::Acquire),
             Surface::Browser(browser) => browser.is_dead(),
+        }
+    }
+
+    /// Whether the daemon's reaper thread observed the direct PTY child's
+    /// exit. Authoritative liveness for the daemon's own children — unlike
+    /// OS pid probes it cannot read stale-alive after pid reuse (macOS) or
+    /// on platforms without a /proc zombie check. Pipe-backed surfaces
+    /// have no OS child, so callers pair this with [`Self::is_dead`].
+    pub fn child_exited(&self) -> bool {
+        match self {
+            Surface::Pty(pty) => pty.child_exited.load(Ordering::Acquire),
+            Surface::Browser(_) => false,
         }
     }
 

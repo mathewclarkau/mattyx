@@ -6753,17 +6753,27 @@ fn respawn_cli_covers_refusal_force_replay_and_usage() {
     assert_success(&report);
 
     // The child may need a moment to exit; poll respawn until it succeeds.
-    let deadline = Instant::now() + Duration::from_secs(5);
+    // Capture the last failure output so a slow/refusing path is diagnosable
+    // from CI logs alone (the first macos run of this test failed opaquely).
+    let deadline = Instant::now() + Duration::from_secs(10);
     let mut respawned = None;
+    let mut last_output = String::new();
     while Instant::now() < deadline {
         let out = cli(&server, &["respawn", "--pane", &pane.to_string()]);
         if out.status.success() {
             respawned = Some(String::from_utf8(out.stdout).unwrap().trim().parse::<u64>().unwrap());
             break;
         }
+        last_output = format!(
+            "status={:?} stdout={} stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).trim(),
+            String::from_utf8_lossy(&out.stderr).trim(),
+        );
         std::thread::sleep(Duration::from_millis(100));
     }
-    let new_surface = respawned.expect("respawn of the dead pane must succeed within 5s");
+    let new_surface =
+        respawned.unwrap_or_else(|| panic!("respawn of the dead pane must succeed within 10s; last: {last_output}"));
     assert_ne!(new_surface, dead_surface);
 
     // The fresh child re-ran the recorded command.
