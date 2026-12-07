@@ -333,8 +333,14 @@ impl Child for PipeChild {
         Ok(self.exit_status())
     }
 
-    // No process: a pipe surface has no pid for /proc walks or tree kills.
+    // A pipe surface has no pid for /proc walks or tree kills.
     fn process_id(&self) -> Option<u32> {
+        None
+    }
+
+    // Likewise no OS handle on Windows — the pipe child is not an OS process.
+    #[cfg(windows)]
+    fn as_raw_handle(&self) -> Option<*mut std::ffi::c_void> {
         None
     }
 }

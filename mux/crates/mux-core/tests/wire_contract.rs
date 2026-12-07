@@ -744,7 +744,11 @@ fn window_title_commands_return_empty_and_emit_requests() {
 /// seeded pane, its registered agent, and the live PTY all survive.
 #[test]
 fn reload_config_emits_reload_and_keeps_panes_and_agents_mid_session() {
-    let server = mux_with_workspace("wire-reload-mid-session");
+    // An explicit echo-capable stub child: under the PipeTransport harness
+    // there is no kernel line discipline to echo writes back (the old
+    // default-PTY harness relied on it), so liveness is proven by `cat`
+    // round-tripping the marker.
+    let server = mux_with_command("wire-reload-mid-session", vec!["/bin/cat".to_string()]);
     let surface = server.surface;
     let register = rpc(
         &server.sock,
