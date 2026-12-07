@@ -53,6 +53,8 @@ const BARE_BOOL_FLAGS: &[&str] = &[
     "dry-run",
     "gc",
     "no-gc",
+    // Issue #212: `wait-for --new-only`.
+    "new-only",
 ];
 
 /// Verbs that accept one bare positional argument alongside their flags
@@ -175,7 +177,9 @@ pub(crate) const VERBS: &[VerbSpec] = &[
     },
     VerbSpec {
         name: "wait-for",
-        allowed: &["surface", "pattern", "timeout-ms"],
+        // Issue #212: --new-only restricts the match to output produced
+        // after the call started.
+        allowed: &["surface", "pattern", "timeout-ms", "new-only"],
         build: build_wait_for,
         print: print_empty,
         stream: false,
@@ -2014,11 +2018,21 @@ fn build_agent_start(flags: &FlagMap) -> Result<Value, UsageError> {
 }
 
 fn build_wait_for(flags: &FlagMap) -> Result<Value, UsageError> {
-    Ok(json!({
+    let mut value = json!({
         "surface": flags.required_u64("surface")?,
         "pattern": flags.required("pattern")?,
         "timeout_ms": flags.required_u64("timeout-ms")?,
-    }))
+    });
+    // Issue #212: `--new-only` ignores everything on screen when the verb
+    // starts (scrollback included) and matches only output produced after
+    // it. Only a literal `true` is put on the wire, so a default request
+    // stays byte-identical to the pre-#212 payload (an old daemon ignores
+    // the extra field and runs the full-screen scan; its reply then lacks
+    // the `new_only` key the new daemon adds).
+    if flags.optional_bool("new-only") == Some(true) {
+        value["new_only"] = json!(true);
+    }
+    Ok(value)
 }
 
 fn build_run(flags: &FlagMap) -> Result<Value, UsageError> {
