@@ -1818,6 +1818,139 @@ reattaching to remote session {session_id} on {host} \
         self.close_surfaces(tabs);
     }
 
+    /// Issue #214: re-run a dead pane's recorded command in place. Spawns
+    /// a fresh pty surface from the old active tab's recorded argv/env
+    /// (the [`Surface::spawn_command`]/[`Surface::spawn_env`] recording —
+    /// criterion 4 reuses that path instead of adding a second one),
+    /// atomically swaps it into the pane's tab slot (same pane id, same
+    /// tab index), kills the old surface, carries the tab name, and
+    /// re-seeds the agent registration so a named agent survives at Hook
+    /// authority with its state reset to `unknown` (criterion 3).
+    ///
+    /// The liveness/force gate lives in `server.rs`; this method performs
+    /// only the already-authorized mutation.
+    pub fn respawn_pane(self: &Arc<Self>, pane: PaneId) -> anyhow::Result<Arc<Surface>> {
+        // 1. Resolve the pane's active surface and snapshot the replay
+        //    data under the lock (the child spawn happens outside it).
+        let (old, old_id, old_name, agent) = {
+            let state = self.state.lock().unwrap();
+            let Some(pane_ref) = state.panes.get(&pane) else {
+                anyhow::bail!("unknown pane {pane}");
+            };
+            let Some(old_id) = pane_ref.active_surface() else {
+                anyhow::bail!("pane {pane} has no active tab");
+            };
+            let Some(old) = state.surfaces.get(&old_id).cloned() else {
+                anyhow::bail!("pane {pane} has no active tab");
+            };
+            let old_name = old.name();
+            let agent = old.agent_report().and_then(|report| report.agent);
+            (old, old_id, old_name, agent)
+        };
+
+        // 2. Snapshot the recorded argv/env and the best-known cwd. mtyx's
+        //    own auto-injected socket keys are filtered out of the env —
+        //    `refresh_socket_env` re-injects the daemon's live path at
+        //    spawn, so a stale socket path can never ride into the fresh
+        //    child (same rule `layout_doc` applies on export).
+        let command = old.spawn_command();
+        let extra_env: Vec<(String, String)> = old
+            .spawn_env()
+            .into_iter()
+            .filter(|(key, _)| !crate::layout_doc::AUTO_ENV_KEYS.contains(&key.as_str()))
+            .collect();
+        let cwd = old.cwd().or_else(|| self.pane_cwd(pane));
+        let size = self.pane_size(pane);
+        let overrides = SpawnOverrides { command, extra_env, cwd };
+
+        // 3. Spawn the replacement (this re-records the replayed argv on
+        //    the new surface through the same spawn path).
+        let new_surface = self.spawn_surface(None, size, Some(&overrides))?;
+
+        // 4. Atomically swap it into the pane's tab slot. `active_tab` stays
+        //    put when the old tab is still there; if `surface_exited` reaped
+        //    it in the window above, push the fresh surface as a new active
+        //    tab instead so the pane id still wins.
+        {
+            let mut state = self.state.lock().unwrap();
+            state.surfaces.remove(&old_id);
+            match state.panes.get_mut(&pane) {
+                Some(pane_ref) => match pane_ref.tabs.iter_mut().find(|id| **id == old_id) {
+                    Some(slot) => *slot = new_surface.id,
+                    None => {
+                        pane_ref.tabs.push(new_surface.id);
+                        pane_ref.active_tab = pane_ref.tabs.len() - 1;
+                    }
+                },
+                None => {
+                    // The pane collapsed entirely in the window above (its
+                    // last tab was reaped). Re-create it under the same id
+                    // in a fresh workspace so the caller still gets its pane.
+                    let active_at = self.next_active_at();
+                    let pane_id = pane;
+                    let screen_id = self.next_id();
+                    let ws_id = self.next_id();
+                    state.panes.insert(
+                        pane_id,
+                        Pane {
+                            id: pane_id,
+                            name: None,
+                            tabs: vec![new_surface.id],
+                            active_tab: 0,
+                            active_at,
+                            worktrees: Vec::new(),
+                        },
+                    );
+                    let ws_name = format!("{}", state.workspaces.len() + 1);
+                    state.workspaces.push(Workspace {
+                        id: ws_id,
+                        name: ws_name,
+                        screens: vec![Screen {
+                            id: screen_id,
+                            name: None,
+                            root: Node::Leaf(pane_id),
+                            active_pane: pane_id,
+                            zoomed: None,
+                        }],
+                        active_screen: 0,
+                        color: None,
+                        icon: None,
+                    });
+                    state.active_workspace = state.workspaces.len() - 1;
+                }
+            }
+        }
+        self.emit(MuxEvent::TreeChanged);
+
+        // 5. Kill the old surface: force-kills a live child under `--force`,
+        //    and for a dead child SIGTERMs its pty process group so orphan
+        //    descendants holding the slave open drain and EOF (the old id is
+        //    already out of `state.surfaces`, so its `surface_exited` no-ops).
+        old.kill();
+
+        // 6. Carry the tab name.
+        if old_name.is_some() {
+            new_surface.set_name(old_name);
+        }
+
+        // 7. Retain the agent registration: name at Hook authority, state
+        //    reset to `unknown` (exactly the fresh `agent-register` shape).
+        if let Some(name) = agent {
+            self.report_agent(
+                new_surface.id,
+                AgentState::Unknown,
+                AgentStateSource::Hook,
+                None,
+                Some(name),
+                None,
+            );
+        }
+
+        // 8. Exit-before-attach window (same as new-tab).
+        self.reap_if_dead(&new_surface);
+        Ok(new_surface)
+    }
+
     /// Close a screen and every pane/tab in it.
     pub fn close_screen(&self, target: ScreenId) -> bool {
         let tabs = {

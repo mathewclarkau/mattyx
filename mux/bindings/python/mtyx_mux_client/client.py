@@ -66,6 +66,12 @@ class SurfaceResult:
 
 
 @dataclass(frozen=True)
+class RespawnResult:
+    surface: int
+    pane: int
+
+
+@dataclass(frozen=True)
 class ReadScreenResult:
     text: str
 
@@ -423,6 +429,10 @@ class MuxClient:
     def close_pane(self, pane: int) -> EmptyResult:
         self._request("close-pane", pane=pane)
         return EmptyResult()
+
+    def respawn(self, pane: int, force: bool = False) -> RespawnResult:
+        data = self._request("respawn", pane=pane, force=force or None)
+        return RespawnResult(surface=int(data["surface"]), pane=int(data["pane"]))
 
     def close_screen(self, screen: int) -> EmptyResult:
         self._request("close-screen", screen=screen)

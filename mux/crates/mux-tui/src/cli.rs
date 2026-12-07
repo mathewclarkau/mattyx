@@ -272,6 +272,13 @@ pub(crate) const VERBS: &[VerbSpec] = &[
         stream: false,
     },
     VerbSpec {
+        name: "respawn",
+        allowed: &["pane", "force"],
+        build: build_respawn,
+        print: print_surface,
+        stream: false,
+    },
+    VerbSpec {
         name: "zoom-pane",
         allowed: &["pane"],
         build: build_zoom_pane,
@@ -1315,6 +1322,17 @@ fn build_subscribe(flags: &FlagMap) -> Result<Value, UsageError> {
 
 fn build_pane(flags: &FlagMap) -> Result<Value, UsageError> {
     Ok(json!({ "pane": flags.required_u64("pane")? }))
+}
+
+/// Issue #214: re-run a dead pane's recorded command in place. `--force`
+/// kills a live pane's child first (tmux `respawn-pane -k` semantics);
+/// omit the key when absent so the wire default (`false`) applies.
+fn build_respawn(flags: &FlagMap) -> Result<Value, UsageError> {
+    let mut value = json!({ "pane": flags.required_u64("pane")? });
+    if let Some(force) = flags.optional_bool("force") {
+        value["force"] = json!(force);
+    }
+    Ok(value)
 }
 
 fn build_zoom_pane(flags: &FlagMap) -> Result<Value, UsageError> {

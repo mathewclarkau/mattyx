@@ -29,7 +29,7 @@ pub const LAYOUT_SCHEMA_VERSION: u32 = 1;
 /// are re-derived from the *applying* daemon's live socket path, so they
 /// must never round-trip through an exported file (a stale
 /// `MTYX_MUX_SOCKET` would detach the restored fleet).
-const AUTO_ENV_KEYS: &[&str] = &["MTYX_MUX_SOCKET", "MTYX_SOCKET_PATH"];
+pub(crate) const AUTO_ENV_KEYS: &[&str] = &["MTYX_MUX_SOCKET", "MTYX_SOCKET_PATH"];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LayoutDocument {

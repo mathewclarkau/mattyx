@@ -152,6 +152,12 @@ fn identify_envelope_and_data_shape() {
             "capabilities.{key} must be a bool (issue #213): {capabilities}"
         );
     }
+    // Issue #214 additive: the `respawn` verb rides its own capability
+    // key exactly like #213's verbs; `PROTOCOL_VERSION` stays 8.
+    assert!(
+        capabilities["respawn"].is_boolean(),
+        "capabilities.respawn must be a bool (issue #214): {capabilities}"
+    );
 }
 
 /// Issue #213: open a dedicated `subscribe` stream. The `{}` reply may be
@@ -876,4 +882,247 @@ fn scroll_surface_emits_scroll_changed_on_subscribe_stream() {
             }
         }
     }
+}
+
+/// The recorded command of the dead-pane fixture: install a SIGHUP ignore
+/// in the shell BEFORE forking, then echo a marker and hand the pty slave
+/// to a backgrounded `sleep`. A bare `sleep 60 &` shares the shell's
+/// process group and is killed by the kernel's SIGHUP when the session
+/// leader (`sh`) exits, closing the pty; because SIG_IGN dispositions are
+/// inherited across fork+exec, the `sleep` survives the shell's exit and
+/// keeps the slave open until the 60 s elapse. Setting the trap first (not
+/// in the already-forked subshell) removes the scheduler race where the
+/// child is HUP'd before it can install its own handler.
+fn dead_pane_command(marker: &str) -> String {
+    format!("trap \"\" HUP; echo {marker}; sleep 60 &")
+}
+
+/// Issue #214: a pane whose recorded command exits immediately while a
+/// backgrounded child keeps the pty slave open. `sh` exits (so
+/// `is_alive(child_pid)` is false — the zombie-aware probe reaps it), but
+/// no EOF reaches the reader thread until the 60 s `sleep` releases the
+/// slave, so the pane stays in the tree: the respawnable dead pane.
+fn mux_with_dead_pane(prefix: &str, marker: &str) -> WireServer {
+    mux_with_command(
+        prefix,
+        vec!["/bin/sh".to_string(), "-c".to_string(), dead_pane_command(marker)],
+    )
+}
+
+/// Poll until the seeded surface's direct child is no longer alive (the
+/// zombie-aware `process::is_alive` probe).
+fn wait_for_dead_child(server: &WireServer, surface: u64) -> bool {
+    wait_for(
+        || {
+            let pid = server.mux.surface(surface).and_then(|s| s.child_pid());
+            match pid {
+                Some(pid) if !mux_core::process::is_alive(pid) => Some(()),
+                _ => None,
+            }
+        },
+        Duration::from_secs(10),
+    )
+    .is_some()
+}
+
+/// Issue #214 AC1/AC4/AC5: respawning a dead pane re-runs its recorded
+/// argv in place — the same pane id gets a fresh surface, and the fresh
+/// child re-runs the marker command.
+#[test]
+fn respawn_dead_pane_reruns_recorded_command_in_place() {
+    let server = mux_with_dead_pane("wire-respawn-in-place", "RESPAWN_MARK");
+    let old = server.surface;
+    let pane = first_pane(&server.sock);
+    assert!(
+        wait_for_dead_child(&server, old),
+        "the seeded child must exit while the pane persists"
+    );
+
+    let respawn = rpc(&server.sock, json!({"id": 80, "cmd": "respawn", "pane": pane}));
+    assert_envelope(&respawn, 80);
+    let new = respawn["data"]["surface"].as_u64().expect("respawn must return a surface id");
+    assert_ne!(new, old, "respawn must spawn a fresh surface: {respawn}");
+    assert_eq!(respawn["data"]["pane"], json!(pane), "respawn must keep the pane id: {respawn}");
+
+    // Criterion 4: the recorded argv is replayed on the fresh surface.
+    let surface = server.mux.surface(new).expect("fresh surface must exist");
+    assert_eq!(
+        surface.spawn_command(),
+        Some(vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            dead_pane_command("RESPAWN_MARK"),
+        ]),
+        "the recorded argv must be replayed"
+    );
+
+    // Criterion 1: the SAME pane id now holds only the fresh surface, in
+    // the same tab slot.
+    let tree = rpc(&server.sock, json!({"id": 81, "cmd": "list-workspaces"}));
+    assert_envelope(&tree, 81);
+    let pane_node = tree["data"]["workspaces"][0]["screens"][0]["panes"]
+        .as_array()
+        .expect("panes")
+        .iter()
+        .find(|p| p["id"].as_u64() == Some(pane))
+        .unwrap_or_else(|| panic!("respawn must keep pane {pane}: {tree}"));
+    let ids: Vec<u64> = pane_node["tabs"]
+        .as_array()
+        .expect("tabs")
+        .iter()
+        .filter_map(|tab| tab["surface"].as_u64())
+        .collect();
+    assert_eq!(ids, vec![new], "the pane must hold only the fresh surface in place: {tree}");
+
+    // The fresh child re-runs the command: the marker is on screen again.
+    let seen = wait_for(
+        || {
+            let screen =
+                rpc(&server.sock, json!({"id": 82, "cmd": "read-screen", "surface": new}));
+            let text = screen["data"]["text"].as_str().unwrap_or("");
+            text.contains("RESPAWN_MARK").then(|| text.to_string())
+        },
+        Duration::from_secs(10),
+    );
+    assert!(seen.is_some(), "the fresh child must re-run the recorded command");
+}
+
+/// Issue #214 AC3/AC5: the registered agent name survives respawn (named
+/// addressing keeps working) and its semantic state resets to `unknown`
+/// at Hook authority until hooks re-report.
+#[test]
+fn respawn_dead_pane_keeps_agent_name_and_resets_state() {
+    let server = mux_with_dead_pane("wire-respawn-agent", "AGENT_MARK");
+    let old = server.surface;
+    let pane = first_pane(&server.sock);
+
+    // Drive a non-unknown state via socket, then register the name at Hook
+    // authority (preserving that state) — the shape `agent start` produces.
+    let working = rpc(
+        &server.sock,
+        json!({"id": 90, "cmd": "report-agent", "surface": old, "state": "working", "source": "socket"}),
+    );
+    assert_envelope(&working, 90);
+    let register = rpc(
+        &server.sock,
+        json!({"id": 91, "cmd": "agent-register", "surface": old, "agent": "phoenix"}),
+    );
+    assert_envelope(&register, 91);
+    assert_eq!(
+        register["data"]["state"],
+        json!("working"),
+        "hook registration preserves the pre-existing state: {register}"
+    );
+
+    assert!(
+        wait_for_dead_child(&server, old),
+        "the seeded child must exit while the pane persists"
+    );
+
+    let respawn = rpc(&server.sock, json!({"id": 92, "cmd": "respawn", "pane": pane}));
+    assert_envelope(&respawn, 92);
+    let new = respawn["data"]["surface"].as_u64().unwrap();
+    assert_ne!(new, old);
+
+    // Criterion 3: the name maps to the NEW surface at `unknown`/Hook.
+    let agents = rpc(&server.sock, json!({"id": 93, "cmd": "list-agents"}));
+    assert_envelope(&agents, 93);
+    let record = agents["data"]["agents"]
+        .as_array()
+        .expect("agents")
+        .iter()
+        .find(|a| a["agent"] == json!("phoenix"))
+        .unwrap_or_else(|| panic!("agent name must survive respawn: {agents}"));
+    assert_eq!(record["surface"], json!(new), "name must map to the fresh surface: {record}");
+    assert_eq!(record["state"], json!("unknown"), "state must reset to unknown: {record}");
+    assert_eq!(record["source"], json!("hook"), "the re-seed is at Hook authority: {record}");
+
+    // Named addressing keeps working: `agent-read` resolves the name and
+    // reports the fresh surface id.
+    let read = rpc(
+        &server.sock,
+        json!({"id": 94, "cmd": "agent-read", "target": "phoenix", "source": "visible"}),
+    );
+    assert_envelope(&read, 94);
+    assert_eq!(
+        read["data"]["surface"],
+        json!(new),
+        "name-addressed read must land on the fresh surface: {read}"
+    );
+
+    // A name-addressed write is accepted (state `unknown` clears the
+    // blocked gate); the pty line discipline echoes it onto the screen.
+    let prompt = rpc(
+        &server.sock,
+        json!({"id": 95, "cmd": "agent-prompt", "target": "phoenix", "text": "ping-after-respawn"}),
+    );
+    assert_envelope(&prompt, 95);
+    let echoed = wait_for(
+        || {
+            let screen =
+                rpc(&server.sock, json!({"id": 96, "cmd": "read-screen", "surface": new}));
+            let text = screen["data"]["text"].as_str().unwrap_or("");
+            text.contains("ping-after-respawn").then(|| text.to_string())
+        },
+        Duration::from_secs(5),
+    );
+    assert!(echoed.is_some(), "the name-addressed prompt must reach the fresh pane");
+}
+
+/// Issue #214 AC2/AC5: a live pane is refused without `force` with the
+/// structured `pane_alive` code and an unchanged tree; `force` replaces
+/// it in place. An unknown pane is a plain error.
+#[test]
+fn respawn_refuses_live_pane_without_force() {
+    let server = mux_with_workspace("wire-respawn-live");
+    let old = server.surface;
+    let pane = first_pane(&server.sock);
+
+    let refused = rpc(&server.sock, json!({"id": 100, "cmd": "respawn", "pane": pane}));
+    assert_eq!(refused["ok"], json!(false), "a live pane must be refused: {refused}");
+    assert_eq!(
+        refused["code"],
+        json!("pane_alive"),
+        "the refusal must carry the stable code: {refused}"
+    );
+
+    // The failed request mutated nothing.
+    let tree = rpc(&server.sock, json!({"id": 101, "cmd": "list-workspaces"}));
+    assert_envelope(&tree, 101);
+    let pane_node = &tree["data"]["workspaces"][0]["screens"][0]["panes"][0];
+    assert_eq!(pane_node["id"].as_u64(), Some(pane));
+    let ids: Vec<u64> = pane_node["tabs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["surface"].as_u64())
+        .collect();
+    assert_eq!(ids, vec![old], "a refused respawn must not touch the tree: {tree}");
+
+    // `force` kills the live child and re-runs it in place.
+    let forced = rpc(&server.sock, json!({"id": 102, "cmd": "respawn", "pane": pane, "force": true}));
+    assert_envelope(&forced, 102);
+    let new = forced["data"]["surface"].as_u64().unwrap();
+    assert_ne!(new, old);
+    assert_eq!(forced["data"]["pane"], json!(pane));
+
+    let tree = rpc(&server.sock, json!({"id": 103, "cmd": "list-workspaces"}));
+    assert_envelope(&tree, 103);
+    let pane_node = &tree["data"]["workspaces"][0]["screens"][0]["panes"][0];
+    let ids: Vec<u64> = pane_node["tabs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["surface"].as_u64())
+        .collect();
+    assert_eq!(ids, vec![new], "a forced respawn replaces the tab in place: {tree}");
+
+    // An unknown pane is a plain (codeless) error.
+    let unknown = rpc(&server.sock, json!({"id": 104, "cmd": "respawn", "pane": 999999u64}));
+    assert_eq!(unknown["ok"], json!(false));
+    assert!(unknown.get("code").is_none(), "unknown pane is a plain error without a code: {unknown}");
+    assert!(
+        unknown["error"].as_str().unwrap_or("").contains("unknown pane"),
+        "error names the pane: {unknown}"
+    );
 }

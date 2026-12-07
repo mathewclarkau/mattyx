@@ -103,7 +103,7 @@ Params: none.
 Result:
 
 ```text
-object{app:"mtyx",version:string,protocol:uint32,capabilities:object{input-ack:bool,osc7501:bool,reload-config:bool,window-title:bool,scroll-changed:bool},session:string,pid:uint32}
+object{app:"mtyx",version:string,protocol:uint32,capabilities:object{input-ack:bool,osc7501:bool,reload-config:bool,window-title:bool,scroll-changed:bool,respawn:bool},session:string,pid:uint32}
 ```
 
 Errors:
@@ -126,7 +126,7 @@ Example:
 
 ```json
 {"id":1,"cmd":"identify"}
-{"id":1,"ok":true,"data":{"app":"mtyx","version":"0.1.0","protocol":8,"capabilities":{"input-ack":true,"osc7501":true,"reload-config":true,"window-title":true,"scroll-changed":true},"session":"main","pid":12345}}
+{"id":1,"ok":true,"data":{"app":"mtyx","version":"0.1.0","protocol":8,"capabilities":{"input-ack":true,"osc7501":true,"reload-config":true,"window-title":true,"scroll-changed":true,"respawn":true},"session":"main","pid":12345}}
 ```
 
 ### ping
@@ -1058,6 +1058,56 @@ Example:
 ```json
 {"id":14,"cmd":"close-pane","pane":2}
 {"id":14,"ok":true,"data":{}}
+```
+
+### respawn
+
+| Field  | Value        |
+| ------ | ------------ |
+| name   | `respawn`    |
+| status | implemented  |
+| since  | protocol 8 (issue #214, additive) |
+
+Re-runs a dead pane's recorded command in place: a fresh child starts in the same pane id and tab slot. Death is the zombie-aware `is_alive(child_pid)` probe — a pane whose child exited while descendants still hold the pty open stays in the tree and is respawnable. A live pane is refused with the structured `pane_alive` code unless `force` is set (tmux `respawn-pane -k` semantics). The fresh surface replays the recorded argv (the same per-pane recording `layout-export` uses), inherits the tab name, and re-seeds any registered agent name at Hook authority with its state reset to `unknown`.
+
+Params:
+
+| Name    | JSON type | Required/default | Constraints                                     |
+| ------- | --------- | ---------------- | ----------------------------------------------- |
+| `pane`  | `Id`      | required         | Must identify a live pane                       |
+| `force` | `bool`    | optional (false) | `true` kills a live pane's child and re-runs it |
+
+Result:
+
+```text
+object{surface:uint64,pane:uint64}
+```
+
+Errors:
+
+| Error                                  | Condition                                    |
+| -------------------------------------- | -------------------------------------------- |
+| `unknown pane <id>`                    | Pane id does not exist                       |
+| `pane <id> has no active tab`          | Pane has no active surface                   |
+| `pane_alive`                           | Pane's child is alive and `force` is not set |
+| `browser surface does not support ...` | Active tab is a browser surface              |
+| `bad request: ...`                     | Missing `pane` or wrong JSON type            |
+
+CLI mapping:
+
+| Item         | Value                        |
+| ------------ | ---------------------------- |
+| Verb         | `respawn`                    |
+| Flags        | `--pane <id>`, `--force`     |
+| Plain stdout | new surface id               |
+| JSON stdout  | exact result object          |
+| Exit codes   | common (1 on `pane_alive`)   |
+
+Example:
+
+```json
+{"id":15,"cmd":"respawn","pane":2}
+{"id":15,"ok":true,"data":{"surface":9,"pane":2}}
 ```
 
 ### close-screen

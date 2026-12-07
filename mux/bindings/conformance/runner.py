@@ -193,6 +193,7 @@ def dispatch(client: MuxClient, cmd: str, params: Dict[str, Any]) -> Any:
         "reload-config": client.reload_config,
         "set-window-title": client.set_window_title,
         "clear-window-title": lambda **kw: client.clear_window_title(),
+        "respawn": lambda **kw: client.respawn(kw["pane"], force=kw.get("force", False)),
         "list-workspaces": client.list_workspaces,
         "send": lambda **kw: client.send(kw["surface"], text=kw.get("text"), bytes_data=kw.get("bytes")),
         "read-screen": client.read_screen,

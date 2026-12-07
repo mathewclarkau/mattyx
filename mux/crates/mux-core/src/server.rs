@@ -194,6 +194,11 @@ pub const CAP_WINDOW_TITLE: &str = "window-title";
 /// `scroll-changed` on `subscribe` streams.
 pub const CAP_SCROLL_CHANGED: &str = "scroll-changed";
 
+/// Issue #214: the respawn capability key in the `identify` response's
+/// `capabilities` object. A daemon reporting it implements the additive
+/// `respawn` verb (re-run a dead pane's recorded command in place).
+pub const CAP_RESPAWN: &str = "respawn";
+
 /// True when an `identify` response's `data` advertises the input-ACK
 /// capability (issue #88).
 pub fn identify_has_input_ack(identify: &Value) -> bool {
@@ -722,6 +727,14 @@ enum Command {
     /// Close a pane and all its tabs.
     ClosePane {
         pane: PaneId,
+    },
+    /// Issue #214: re-run a dead pane's recorded command in place (fresh
+    /// child in the same pane/tab slot). A live pane is refused without
+    /// `force` (tmux `respawn-pane -k` semantics).
+    Respawn {
+        pane: PaneId,
+        #[serde(default)]
+        force: Option<bool>,
     },
     CloseScreen {
         screen: ScreenId,
@@ -2107,6 +2120,7 @@ fn handle_command(
                 CAP_RELOAD_CONFIG: true,
                 CAP_WINDOW_TITLE: true,
                 CAP_SCROLL_CHANGED: true,
+                CAP_RESPAWN: true,
             },
             "session": mux.session_name(),
             "pid": std::process::id(),
@@ -2622,6 +2636,35 @@ fn handle_command(
             }
             mux.close_pane(pane);
             Ok(json!({}))
+        }
+        Command::Respawn { pane, force } => {
+            // Issue #214: resolve the pane's active surface, then gate on
+            // the zombie-aware liveness probe (`process::is_alive`) so a
+            // live pane is refused without `force` (tmux `respawn-pane -k`
+            // semantics). The mutation itself lives in `Mux::respawn_pane`.
+            let surface_id =
+                mux.with_state(|s| s.panes.get(&pane).and_then(|p| p.active_surface()));
+            let Some(surface_id) = surface_id else {
+                if !mux.with_state(|s| s.panes.contains_key(&pane)) {
+                    anyhow::bail!("unknown pane {pane}");
+                }
+                anyhow::bail!("pane {pane} has no active tab");
+            };
+            let surface = get_surface(mux, surface_id)?;
+            require_pty(&surface)?;
+            let live = surface.child_pid().map_or(false, |pid| crate::process::is_alive(pid));
+            if live && !force.unwrap_or(false) {
+                return Err(ServerError::new(
+                    "pane_alive",
+                    format!(
+                        "pane {pane} is alive (surface {}); pass --force to kill and re-run it",
+                        surface.id
+                    ),
+                )
+                .into());
+            }
+            let surface = mux.respawn_pane(pane)?;
+            Ok(json!({ "surface": surface.id, "pane": pane }))
         }
         Command::CloseScreen { screen } => {
             if !mux.close_screen(screen) {

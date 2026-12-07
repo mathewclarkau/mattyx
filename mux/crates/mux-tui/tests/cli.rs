@@ -6653,3 +6653,157 @@ fn reload_config_cli_reports_path_and_keeps_session() {
     let screen = cli(&server, &["read-screen", "--surface", &surface.to_string()]);
     assert_success(&screen);
 }
+
+/// Issue #214 AC1/AC2/AC3/AC5: the `respawn` CLI verb refuses a live
+/// pane without `--force`, replaces it in place under force, replays a
+/// dead pane's recorded command, and preserves the agent name.
+#[test]
+fn respawn_cli_covers_refusal_force_replay_and_usage() {
+    let server = HeadlessServer::start("respawn-cli");
+
+    // `--pane` is required (usage error, exit 2).
+    let usage = cli(&server, &["respawn"]);
+    assert_eq!(usage.status.code(), Some(2), "missing --pane is a usage error: {usage:?}");
+    assert!(
+        String::from_utf8_lossy(&usage.stderr).contains("--pane"),
+        "usage error must name --pane: {usage:?}"
+    );
+
+    // A live default-shell pane is refused without `--force`.
+    let ws = cli(&server, &["new-workspace", "--name", "respawn-live"]);
+    assert_success(&ws);
+    let live_surface: u64 = String::from_utf8(ws.stdout).unwrap().trim().parse().unwrap();
+    let value = list_workspaces_json(&server);
+    let pane = value["workspaces"][0]["screens"][0]["panes"][0]["id"].as_u64().unwrap();
+
+    let refused = cli(&server, &["respawn", "--pane", &pane.to_string()]);
+    assert_eq!(refused.status.code(), Some(1), "a live pane must exit 1: {refused:?}");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("pane_alive"),
+        "stderr must name the structured code: {refused:?}"
+    );
+    // The refusal left the tree intact.
+    let value = list_workspaces_json(&server);
+    assert_eq!(
+        value["workspaces"][0]["screens"][0]["panes"][0]["tabs"][0]["surface"].as_u64(),
+        Some(live_surface),
+        "a refused respawn must not touch the tree"
+    );
+
+    // `--json` refusal carries the exit code in the error envelope.
+    let refused_json = cli(&server, &["--json", "respawn", "--pane", &pane.to_string()]);
+    assert_eq!(refused_json.status.code(), Some(1));
+    let value: serde_json::Value = serde_json::from_slice(&refused_json.stdout).unwrap();
+    assert_eq!(value["ok"], serde_json::json!(false), "envelope: {value}");
+    assert!(
+        value["error"]["message"].as_str().unwrap_or("").contains("pane_alive"),
+        "envelope message must name the code: {value}"
+    );
+
+    // `--force` kills the live child and re-runs it in place.
+    let forced = cli(&server, &["respawn", "--pane", &pane.to_string(), "--force"]);
+    assert_success(&forced);
+    let forced_surface: u64 = String::from_utf8(forced.stdout).unwrap().trim().parse().unwrap();
+    assert_ne!(forced_surface, live_surface);
+    let value = list_workspaces_json(&server);
+    let node = &value["workspaces"][0]["screens"][0]["panes"][0];
+    assert_eq!(node["id"].as_u64(), Some(pane), "the pane id is preserved");
+    assert_eq!(node["tabs"][0]["surface"].as_u64(), Some(forced_surface));
+
+    // `--json` success prints the `{surface, pane}` result data.
+    let forced_json =
+        cli(&server, &["--json", "respawn", "--pane", &pane.to_string(), "--force"]);
+    assert_success(&forced_json);
+    let value: serde_json::Value = serde_json::from_slice(&forced_json.stdout).unwrap();
+    assert!(value["surface"].is_number(), "json result: {value}");
+    assert_eq!(value["pane"].as_u64(), Some(pane), "json result: {value}");
+
+    // Dead-pane replay: a tab whose child exits while a backgrounded
+    // `sleep` holds the pty open stays in the tree, respawnable.
+    let tab = cli(
+        &server,
+        &[
+            "new-tab",
+            "--exec",
+            "--",
+            "/bin/sh",
+            "-c",
+            "trap \"\" HUP; echo CLIMARK; sleep 60 &",
+        ],
+    );
+    assert_success(&tab);
+    let dead_surface: u64 = String::from_utf8(tab.stdout).unwrap().trim().parse().unwrap();
+
+    // Name the dead tab's pane via report-agent's --agent (the CLI has no
+    // standalone agent-register verb).
+    let report = cli(
+        &server,
+        &[
+            "report-agent",
+            "--surface",
+            &dead_surface.to_string(),
+            "--state",
+            "working",
+            "--source",
+            "socket",
+            "--agent",
+            "climark-agent",
+        ],
+    );
+    assert_success(&report);
+
+    // The child may need a moment to exit; poll respawn until it succeeds.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut respawned = None;
+    while Instant::now() < deadline {
+        let out = cli(&server, &["respawn", "--pane", &pane.to_string()]);
+        if out.status.success() {
+            respawned = Some(String::from_utf8(out.stdout).unwrap().trim().parse::<u64>().unwrap());
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let new_surface = respawned.expect("respawn of the dead pane must succeed within 5s");
+    assert_ne!(new_surface, dead_surface);
+
+    // The fresh child re-ran the recorded command.
+    let seen = (0..50).find_map(|_| {
+        let screen = cli(&server, &["read-screen", "--surface", &new_surface.to_string()]);
+        if screen.status.success()
+            && String::from_utf8_lossy(&screen.stdout).contains("CLIMARK")
+        {
+            Some(())
+        } else {
+            std::thread::sleep(Duration::from_millis(100));
+            None
+        }
+    });
+    assert!(seen.is_some(), "the fresh child must re-run the recorded command (CLIMARK)");
+
+    // The pane id survives; the dead surface is replaced in place.
+    let value = list_workspaces_json(&server);
+    let node = &value["workspaces"][0]["screens"][0]["panes"][0];
+    assert_eq!(node["id"].as_u64(), Some(pane), "the pane id survives a dead-tab respawn");
+    let ids: Vec<u64> = node["tabs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["surface"].as_u64())
+        .collect();
+    assert!(ids.contains(&new_surface), "the fresh surface is in place: {value}");
+    assert!(!ids.contains(&dead_surface), "the dead surface is gone: {value}");
+
+    // The agent name maps to the fresh surface at `unknown`.
+    let agents = cli(&server, &["--json", "list-agents"]);
+    assert_success(&agents);
+    let value: serde_json::Value = serde_json::from_slice(&agents.stdout).unwrap();
+    let record = value["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["agent"] == serde_json::json!("climark-agent"))
+        .cloned()
+        .expect("agent name must survive respawn");
+    assert_eq!(record["surface"].as_u64(), Some(new_surface), "name maps to the fresh surface");
+    assert_eq!(record["state"].as_str(), Some("unknown"), "state resets to unknown");
+}
