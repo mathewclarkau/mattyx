@@ -68,6 +68,25 @@ pub struct SurfaceOptions {
     /// a local child process (see `remote_pty.rs`). Per-spawn, not part
     /// of a `Mux`'s default template.
     pub remote: Option<crate::remote_pty::RemoteSpec>,
+    /// Issue #215: an explicit pty source. When set, [`Surface::spawn`]
+    /// opens its pty pair through this transport instead of the kernel
+    /// (`remote` is ignored). Production code never sets it — the only
+    /// implementor is the in-memory `pipe_pty::PipeTransport`, which lets
+    /// the structural/layout/persist test families run without `openpty`.
+    pub transport: Option<Arc<dyn PtyTransport>>,
+}
+
+/// Where a [`Surface`] gets its pty pair from (issue #215).
+///
+/// The pair is the transport: everything a surface does with a pty goes
+/// through `portable_pty`'s `MasterPty`/`SlavePty`/`Child`/`ChildKiller`,
+/// which `remote_pty.rs` already implements over SSH. The production
+/// default is `SurfaceOptions::transport == None`, which opens a kernel
+/// pty exactly as before; a `PtyTransport` is how a test hands the
+/// surface a pair backed by something else.
+pub trait PtyTransport: std::fmt::Debug + Send + Sync {
+    /// Open one pty pair at `size` (mirrors `portable_pty::PtySystem::openpty`).
+    fn open(&self, size: PtySize) -> anyhow::Result<portable_pty::PtyPair>;
 }
 
 /// Default headless VT geometry (issue #99): the size a surface spawns
@@ -133,6 +152,7 @@ impl Default for SurfaceOptions {
             browser_max_capture_megapixels: 2.0,
             browser_capture_scale: None,
             remote: None,
+            transport: None,
         }
     }
 }
@@ -260,7 +280,9 @@ pub struct AgentReport {
     /// the name-addressed verbs (`agent-read`, `agent-send`,
     /// `wait-agent-status`). Preserved across later reports that omit
     /// it, so interim hook/socket reports don't break name addressing;
-    /// replaced when a report carries a new name.
+    /// replaced when a report carries a new name. Dropped with the whole
+    /// report when the surface closes (issue #217), which is what frees
+    /// the name for another pane.
     pub agent: Option<String>,
     /// Last message (issue #75): free-text context from the reporting
     /// agent ("compiling", "waiting on user", …). Reflects the latest
@@ -366,6 +388,14 @@ pub struct PtySurface {
     /// otherwise outlive a single-pid SIGHUP from ChildKiller.
     child_pid: Option<u32>,
     dead: AtomicBool,
+    /// Issue #217: set by [`Surface::seal`] the moment the surface's
+    /// teardown starts — every `Mux` close/reap/shutdown path seals (and
+    /// `kill` begins with it). Once set, `agent_report()` stays `None` and
+    /// the PTY reader thread stops feeding agent/notification rows for the
+    /// surface, so a closed pane's trailing output cannot resurrect rows
+    /// for a dead id (the mux purges them at close). Written under the
+    /// `agent` lock; the reader thread reads it lock-free.
+    closed: AtomicBool,
     /// Set when output arrived since the last render; cleared by the
     /// frontend when it draws.
     dirty: AtomicBool,
@@ -513,10 +543,12 @@ impl Surface {
         mux: Weak<Mux>,
     ) -> anyhow::Result<Arc<Surface>> {
         let size = PtySize { rows: opts.rows, cols: opts.cols, pixel_width: 0, pixel_height: 0 };
-        let pty = match &opts.remote {
-            Some(spec) => crate::remote_pty::open_remote_pty(spec, size)
+        let pty = match (&opts.transport, &opts.remote) {
+            // Issue #215: an explicit transport (test infra) replaces the kernel pty.
+            (Some(transport), _) => transport.open(size).context("opening transport pty")?,
+            (None, Some(spec)) => crate::remote_pty::open_remote_pty(spec, size)
                 .with_context(|| format!("opening remote pty for {spec:?}"))?,
-            None => native_pty_system()
+            (None, None) => native_pty_system()
                 .openpty(size)
                 .context("opening local pty (check /dev/ptmx and devpts mount)")?,
         };
@@ -647,6 +679,7 @@ impl Surface {
             spawn_command: opts.command.clone().filter(|argv| !argv.is_empty()),
             spawn_env: opts.extra_env.clone(),
             agent: Mutex::new(None),
+            closed: AtomicBool::new(false),
             state_seq: std::sync::atomic::AtomicU64::new(0),
             size: Mutex::new((opts.cols, opts.rows)),
             mux: mux.clone(),
@@ -720,6 +753,14 @@ impl Surface {
                     {
                         let _g = pty.output_lock.lock().unwrap();
                         pty.output_cvar.notify_all();
+                    }
+                    // Issue #217: a closed surface's agent/notification rows
+                    // were purged by the mux when it left the tree (see
+                    // `Surface::seal`); the dying child's trailing output
+                    // must not re-create them for a dead id. Keep draining
+                    // to EOF so the exit is still observed.
+                    if surface.is_closed() {
+                        continue;
                     }
                     // Issue #176: feed the 7501 scanner before the
                     // notification watcher so a highest-tier 7501 report
@@ -1127,7 +1168,8 @@ impl Surface {
     /// agent is active. Returns the report now in effect and whether
     /// this call is the one that applied it (`false` when rejected by
     /// the authority rule, in which case the report is the unchanged
-    /// prior one), or `None` for a non-PTY surface.
+    /// prior one), or `None` for a non-PTY surface — or, since issue #217,
+    /// for a closed surface, which keeps no report.
     ///
     /// Issue #176's done-releases-authority rule: a terminal OSC 7501
     /// report (`Osc7501` source + `Done` state) stops exercising its
@@ -1139,8 +1181,9 @@ impl Surface {
     ///
     /// Name semantics (issue #75): an incoming report that omits `agent`
     /// keeps the pane's established name (names live as long as the pane
-    /// has a report); `message` — like `state` — always reflects the
-    /// latest applied report.
+    /// has a report — that is, until it closes: issue #217's `seal` drops
+    /// the report and frees the name); `message` — like `state` — always
+    /// reflects the latest applied report.
     pub fn set_agent_report(
         &self,
         state: AgentState,
@@ -1151,6 +1194,13 @@ impl Surface {
     ) -> Option<(AgentReport, bool)> {
         let pty = self.as_pty()?;
         let mut current = pty.agent.lock().unwrap();
+        // Issue #217: a closed surface keeps no report (its registration
+        // was dropped by `seal`). Checked under the same lock `seal` takes,
+        // so a report racing a close is either cleared by it or refused
+        // here — never resurrected on the closed surface.
+        if pty.closed.load(Ordering::Acquire) {
+            return None;
+        }
         let accept = current.as_ref().map_or(true, |existing| {
             source >= existing.source
                 || (existing.source == AgentStateSource::Osc7501
@@ -1187,6 +1237,36 @@ impl Surface {
         }
     }
 
+    /// Issue #217: has this surface's teardown started ([`Self::seal`])?
+    /// Distinct from [`Self::is_dead`], which only flips once the PTY
+    /// reader observes EOF. A closed surface carries no agent report and
+    /// accepts no further agent/notification rows. Browser surfaces never
+    /// carry agent state, so they report `false`.
+    pub fn is_closed(&self) -> bool {
+        self.as_pty().is_some_and(|pty| pty.closed.load(Ordering::Acquire))
+    }
+
+    /// Issue #217: seal the surface — its teardown has started. Drops the
+    /// named-agent registration (the name is reusable at once) and, from
+    /// here on, [`Self::set_agent_report`] is refused and the PTY reader
+    /// thread stops feeding agent/notification rows, so a closed pane's
+    /// trailing output cannot resurrect rows for a dead id. Idempotent,
+    /// and the first thing [`Self::kill`] does, so every teardown path
+    /// seals; `Mux` also seals explicitly where it pairs the purge with
+    /// the tree removal (see its close paths). Browser surfaces carry no
+    /// agent state, so this is a no-op for them.
+    pub(crate) fn seal(&self) {
+        let Some(pty) = self.as_pty() else {
+            return;
+        };
+        // Under the `agent` lock — the same lock `set_agent_report` checks
+        // `closed` under — so a report racing the seal is either cleared
+        // here or refused there, never resurrected on a closed surface.
+        let mut agent = pty.agent.lock().unwrap();
+        pty.closed.store(true, Ordering::Release);
+        *agent = None;
+    }
+
     /// Clear the coalesced output flag; returns whether output was pending.
     pub fn take_dirty(&self) -> bool {
         match self {
@@ -1210,7 +1290,12 @@ impl Surface {
         Ok(AttachStream { cols, rows, replay, stream: rx })
     }
 
+    /// Tear the surface down. Issue #217: the surface is sealed first
+    /// (`set_agent_report` then refuses, the PTY reader stops feeding
+    /// agent/notification rows, and the mux purges the surface's durable
+    /// rows alongside), then the child is killed.
     pub fn kill(&self) {
+        self.seal();
         match self {
             Surface::Pty(pty) => {
                 // Issue #28: kill the whole process tree rooted at the PTY

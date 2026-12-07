@@ -14,6 +14,7 @@ mod model;
 mod mux;
 mod notify;
 mod persist;
+pub mod pipe_pty;
 pub mod process;
 pub mod remote_pty;
 mod short_id;
@@ -66,12 +67,14 @@ pub use layout_doc::{
 };
 pub use model::{IconName, Node, Pane, Screen, State, Workspace};
 pub use mux::{CloseWorkspaceReport, Mux, MuxEvent, WorktreeChild};
+pub use pipe_pty::{PipePty, PipeSpawn, PipeTransport};
 pub use remote_pty::RemoteSpec;
 pub use short_id::assign_short_ids;
 pub use surface::{
     parse_vt_size, AgentReport, AgentState, AgentStateSource, AttachFrame, AttachStream,
     BrowserAttachState, BrowserFrame, BrowserFrameStream, BrowserSource, BrowserStatus,
-    ConfirmedSendError, DefaultColors, SpawnOverrides, Surface, SurfaceKind, SurfaceOptions,
+    ConfirmedSendError, DefaultColors, PtyTransport, SpawnOverrides, Surface, SurfaceKind,
+    SurfaceOptions,
 };
 pub use worktree::WorktreeRecord;
 

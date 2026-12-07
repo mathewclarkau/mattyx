@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use mux_core::platform::transport;
-use mux_core::{Mux, SurfaceOptions};
+use mux_core::{Mux, PipeTransport, SurfaceOptions};
 use serde_json::{json, Value};
 
 fn wait_for<T>(mut f: impl FnMut() -> Option<T>, timeout: Duration) -> Option<T> {
@@ -74,9 +74,11 @@ fn assert_envelope(resp: &Value, id: u64) {
     assert!(resp.get("error").is_none(), "unexpected error field: {resp}");
 }
 
-/// A live mux with one default PTY workspace, plus its control socket.
-/// RAII guard: dropping it removes the session's `.sock`/`.pid` pair
-/// (issue #136 — this suite used to leak one session per test).
+/// A live PTY-free mux (issue #215) with one default workspace, plus its
+/// control socket: the wire-shape tests need surfaces in the tree and
+/// nothing from a child process, so none is spawned. RAII guard: dropping
+/// it removes the session's `.sock`/`.pid` pair (issue #136 — this suite
+/// used to leak one session per test).
 struct WireServer {
     mux: std::sync::Arc<Mux>,
     sock: std::path::PathBuf,
@@ -90,7 +92,11 @@ impl Drop for WireServer {
 }
 
 fn mux_with_workspace(prefix: &str) -> WireServer {
-    mux_with_command(prefix, vec!["/bin/cat".to_string()])
+    isolate_runtime_dir();
+    serve_with_workspace(Mux::new(
+        unique_session(prefix),
+        PipeTransport::new().options(SurfaceOptions::default()),
+    ))
 }
 
 /// Same isolated runtime + RAII session as [`mux_with_workspace`], but the
@@ -98,14 +104,18 @@ fn mux_with_workspace(prefix: &str) -> WireServer {
 /// output (e.g. the OSC 7501 fixture) through the reader/watcher path.
 fn mux_with_command(prefix: &str, command: Vec<String>) -> WireServer {
     isolate_runtime_dir();
-    let mux = Mux::new(
+    serve_with_workspace(Mux::new(
         unique_session(prefix),
         SurfaceOptions {
             // A stub child so nothing depends on the user's login shell.
             command: Some(command),
             ..Default::default()
         },
-    );
+    ))
+}
+
+/// Shared tail of both fixtures: seed one workspace, bind the socket.
+fn serve_with_workspace(mux: std::sync::Arc<Mux>) -> WireServer {
     let surface = mux.new_workspace(None, None).unwrap();
     let sock = mux_core::server::serve(mux.clone(), None).unwrap();
     WireServer { mux, sock, surface: surface.id }
@@ -484,7 +494,7 @@ fn agent_prompt_shape_and_blocked_gate() {
 /// value. The value reaching the child is proven through the PTY itself.
 #[test]
 fn run_env_shape_and_values_are_not_echoed() {
-    let server = mux_with_workspace("wire-run-env-echo");
+    let server = mux_with_command("wire-run-env-echo", vec!["/bin/cat".to_string()]);
     let resp = rpc(
         &server.sock,
         json!({
@@ -541,7 +551,7 @@ fn run_env_shape_and_values_are_not_echoed() {
 /// in-process) never has the variable in its own environment.
 #[test]
 fn run_env_reaches_target_child_only() {
-    let server = mux_with_workspace("wire-run-env-scope");
+    let server = mux_with_command("wire-run-env-scope", vec!["/bin/cat".to_string()]);
     let first = rpc(
         &server.sock,
         json!({
@@ -740,7 +750,11 @@ fn window_title_commands_return_empty_and_emit_requests() {
 /// seeded pane, its registered agent, and the live PTY all survive.
 #[test]
 fn reload_config_emits_reload_and_keeps_panes_and_agents_mid_session() {
-    let server = mux_with_workspace("wire-reload-mid-session");
+    // An explicit echo-capable stub child: under the PipeTransport harness
+    // there is no kernel line discipline to echo writes back (the old
+    // default-PTY harness relied on it), so liveness is proven by `cat`
+    // round-tripping the marker.
+    let server = mux_with_command("wire-reload-mid-session", vec!["/bin/cat".to_string()]);
     let surface = server.surface;
     let register = rpc(
         &server.sock,

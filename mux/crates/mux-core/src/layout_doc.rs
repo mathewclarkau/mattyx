@@ -366,12 +366,11 @@ mod tests {
     use super::*;
     use crate::{Mux, PaneId, SpawnOverrides, SurfaceId, SurfaceOptions};
 
-    /// A mux whose default spawn is a quiet, long-lived child (mirrors
+    /// A mux whose surfaces spawn PTY-free (issue #215; mirrors
     /// `mux::tests::test_mux`), with mtyx's auto-injected socket env keys
     /// present so capture's exclusion list is exercised.
     fn test_mux() -> Arc<Mux> {
         let opts = SurfaceOptions {
-            command: Some(crate::test_spawn::idle_child_argv()),
             extra_env: vec![
                 ("MTYX_MUX_SOCKET".into(), "/tmp/mtyx-layout-test.sock".into()),
                 ("MTYX_SOCKET_PATH".into(), "/tmp/mtyx-layout-test.sock".into()),
@@ -379,7 +378,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        Mux::new("layout-doc-test", opts)
+        Mux::new("layout-doc-test", crate::PipeTransport::new().options(opts))
     }
 
     fn pane_of(mux: &Mux, surface: SurfaceId) -> PaneId {
