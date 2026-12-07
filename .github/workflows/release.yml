@@ -48,7 +48,7 @@ jobs:
           # preinstalled LLVM (LIBCLANG_PATH step below); the .exe
           # suffix flows through bootstrap.sh, the packaging step and
           # the asset name (mtyx-windows-x86_64.exe).
-          - os: windows-latest
+          - os: windows-2022
             arch: x86_64
             zig_os: windows
             exe_suffix: ".exe"
@@ -166,7 +166,7 @@ jobs:
           targets: ${{ matrix.cargo_target }}
 
       - name: Point bindgen at LLVM (Windows)
-        # windows-latest ships LLVM at C:\Program Files\LLVM with clang
+        # windows-2022 (pinned, issue #219: windows-latest bumped to MSVC 14.52 which needs clang >= 22, too new for zig 0.15.2) ships LLVM at C:\Program Files\LLVM with clang
         # on PATH but not always discoverable by libclang-sys's probing;
         # LIBCLANG_PATH is the documented override.
         if: runner.os == 'Windows'
