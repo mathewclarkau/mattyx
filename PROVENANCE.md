@@ -46,12 +46,13 @@ Append-only. Do not rewrite prior rows when re-syncing.
 |------|-------|--------------|------------|---------|----------|-------|
 | 2026-07 (initial) | Vendor `mux/` + `daemon/remote/` | `adc48877acd03a000da1660006713ac9f81ed611` | — | — | — | Original Linux-port anchor |
 | 2026-07-23 | Classification + batch 1 PATH fix (#29) | Classified against `7652d3b1cf24b86188d8d04efe60dd6d317b39d1`; integrated `d19f59aa2` | 1 | 14 | 13 | Full table in `UPSTREAM.md`. `mux/` still at anchor + port commits; `daemon/remote/` = anchor + PATH cherry-pick |
+| 2026-12-07 | Batch 2 control verbs (#213) | Ported `f452ddbd5` | 2 | 14 | 12 | Adapted to mattyx naming; additive, PROTOCOL_VERSION stays 8 |
 
 **Current code anchors**
 
 | Tree | Base vendor SHA | Plus |
 |------|-----------------|------|
-| `mux/` | `adc48877a` | Linux-port commits only (hooks, sessions CLI, etc.) |
+| `mux/` | `adc48877a` | Linux-port commits only (hooks, sessions CLI, etc.) + port of upstream `f452ddbd5` (#213) |
 | `daemon/remote/` | `adc48877a` | Cherry-pick `d19f59aa2` (remote PTY PATH) |
 | `ghostty/` submodule | `a78fe53ef` | `patches/*.patch` via bootstrap |
 
