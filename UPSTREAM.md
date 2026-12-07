@@ -105,7 +105,7 @@ upstream HEAD `7652d3b1c`. Full tally at classification time:
 | `bb2d8c070` | protocol-6 commands + tests | **defer** | Protocol expansion batch |
 | `f41794c68` | window-manager ops on control socket | **defer** | Depends on protocol-6 direction |
 | `fce37f1cb` | purge agent/notification tables on close | **defer** | Relevant lifecycle fix |
-| `f452ddbd5` | ping, reload-config, window-title, scroll-changed | **defer** | Useful verbs; batch with protocol work |
+| `f452ddbd5` | ping, reload-config, window-title, scroll-changed | **integrate** | Batch 2 (issue #213) — adapted to mtyx naming/protocol, additive |
 | `a44618f64` | SDK publish workflows | **skip** | CI product |
 | `0302b40ea` | sdk 0.1.2 npm publish | **skip** | Packaging |
 | `be3535344` | npx/uvx cmux distribution | **skip** | Packaging |
@@ -128,6 +128,8 @@ upstream HEAD `7652d3b1c`. Full tally at classification time:
 
 **Tally (2026-07-23):** integrated **1** · skipped **14** · deferred **13**.
 
+**Tally (2026-12-07):** integrated **2** · skipped **14** · deferred **12**.
+
 ## Integration log
 
 ### Batch 1 — `re-sync(upstream @ d19f59aa2)` (issue #29)
@@ -136,3 +138,10 @@ upstream HEAD `7652d3b1c`. Full tally at classification time:
 - **Skipped / deferred:** see table above (27 remaining of the 28-commit window).
 - **Code anchor for `daemon/remote/` PATH helper:** still rooted at original vendor `adc48877a`, plus this cherry-picked fix.
 - **`mux/` code anchor:** unchanged at `adc48877a` (+ our port commits).
+
+### Batch 2 — `re-sync(upstream @ f452ddbd5)` (issue #213)
+
+- **Integrated:** `f452ddbd5` — control verbs `ping`, `reload-config`, `set-window-title`/`clear-window-title`, plus `scroll-changed` viewport events. The TUI routes every viewport mutation through `SurfaceHandle::scroll_delta`/`scroll_to_bottom` so local surfaces emit the event; `reload-config` replays the browser settings onto live `Mux` surface options.
+- **Adapted:** upstream's `Mux`/`Surface`/`server` hunks were ported onto mattyx's file layout and naming (`mtyx`, `mux_core::VERSION` rather than `CARGO_PKG_VERSION`, `MTYX_MUX_CONFIG`). `PROTOCOL_VERSION` was **not** bumped: the change is additive, so `identify` instead advertises the `reload-config`, `window-title` and `scroll-changed` capability keys (precedent: #92, #176, #211). `reload-config` is safe mid-session and is pinned by `reload_config_emits_reload_and_keeps_panes_and_agents_mid_session`.
+- **Skipped / deferred:** upstream delivers `scroll-changed` on per-surface attach streams via `spawn_attach_notification_stream`, which does not exist in mattyx — the event is `subscribe`-stream only (the remote TUI subscribes anyway). Upstream's `send-keys` chord path also calls `scroll_to_bottom`; mattyx has no such command, so that hunk was skipped.
+- **`mux/` code anchor:** unchanged at `adc48877a` (+ our port commits, including this one).

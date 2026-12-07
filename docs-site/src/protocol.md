@@ -20,11 +20,11 @@ The client (`mtyx <verb>`) resolves the daemon socket in this order:
 
 ## identify
 
-`identify` reports the protocol version and, since protocol 7 (issue #88), a `capabilities` record for feature negotiation. The defined capabilities are `input-ack`: confirmed (receipted) `send` — see [Confirmed Input](#confirmed-input-receipted-send) — and, since protocol 8 (issue #176, additive), `osc7501`: in-band OSC 7501 agent status (see [In-band agent status](#in-band-agent-status-osc-7501)). A client wanting confirmed input must gate on `capabilities["input-ack"] == true` and refuse (structured `legacy_host_receipt_rejected` error) against a daemon lacking it, never silently downgrade. A client that wants OSC 7501 `agent-state-changed` events to parse can gate on `capabilities["osc7501"] == true`.
+`identify` reports the protocol version and, since protocol 7 (issue #88), a `capabilities` record for feature negotiation. The defined capabilities are `input-ack`: confirmed (receipted) `send` — see [Confirmed Input](#confirmed-input-receipted-send) — and, since protocol 8 (issue #176, additive), `osc7501`: in-band OSC 7501 agent status (see [In-band agent status](#in-band-agent-status-osc-7501)). A client wanting confirmed input must gate on `capabilities["input-ack"] == true` and refuse (structured `legacy_host_receipt_rejected` error) against a daemon lacking it, never silently downgrade. A client that wants OSC 7501 `agent-state-changed` events to parse can gate on `capabilities["osc7501"] == true`. Issue #213 adds three more additive keys: `reload-config` (the `reload-config` verb), `window-title` (`set-window-title`/`clear-window-title`) and `scroll-changed` (`scroll-changed` events on `subscribe` streams) — see [Control verbs](#control-verbs-ping-reload-config-window-title-issue-213).
 
 ```json
 {"id":1,"cmd":"identify"}
-{"id":1,"ok":true,"data":{"app":"mtyx","version":"...","protocol":8,"capabilities":{"input-ack":true,"osc7501":true},"session":"main","pid":12345}}
+{"id":1,"ok":true,"data":{"app":"mtyx","version":"...","protocol":8,"capabilities":{"input-ack":true,"osc7501":true,"reload-config":true,"window-title":true,"scroll-changed":true},"session":"main","pid":12345}}
 ```
 
 ## Reply Envelope
@@ -41,7 +41,7 @@ Responses have this shape:
 
 ## Compatibility Promise
 
-`PROTOCOL_VERSION` (currently **8**) increments on breaking wire changes; additive changes (new commands, new optional request fields, new reply keys, new event kinds) do not bump it. Consumers pin by checking `identify`'s `protocol` field and gating optional features on the `capabilities` record rather than on version arithmetic. The golden wire-shape tests in `mux-core/tests/wire_contract.rs` pin the reply shape of the read-only command families so a shape cannot silently drift.
+`PROTOCOL_VERSION` (currently **8**) increments on breaking wire changes; additive changes (new commands, new optional request fields, new reply keys, new event kinds) do not bump it. The issue #213 control verbs (`ping`, `reload-config`, `set-window-title`, `clear-window-title`) and their `scroll-changed`/`config-reload-requested`/`window-title-requested` events are additive in exactly this sense: `PROTOCOL_VERSION` stays 8 and the three new `identify` capability keys advertise them. Consumers pin by checking `identify`'s `protocol` field and gating optional features on the `capabilities` record rather than on version arithmetic. The golden wire-shape tests in `mux-core/tests/wire_contract.rs` pin the reply shape of the read-only command families so a shape cannot silently drift.
 
 ### Protocol Compatibility Matrix (`PROTOCOL_VERSION = 8`)
 
@@ -55,6 +55,7 @@ Responses have this shape:
 | **Agent Factory Verbs (`agent-register`, `agent-prompt`, `wait-agent-status`)** | Unsupported on pre-v7 daemons; supported on v7 | Supported (`agent_register_shape`, `agent_prompt_shape_and_blocked_gate`) | Supported |
 | **In-band agent status (OSC 7501, `report-agent` source `osc7501`)** | `agent-state-changed` events silently dropped (no `osc7501` source parser) | Supported (`capabilities["osc7501"] == true`, `osc7501_source_value_is_pinned_in_agent_and_workspace_payloads`) | Supported (additive capability) |
 | **Spawn env (`run`.`env`, issue #211)** | ignored — spawns without injection | Supported (`run_env_shape_and_values_are_not_echoed`, `run_env_reaches_target_child_only`) | Supported (additive field) |
+| **Control verbs (`ping`, `reload-config`, `set-window-title`, `clear-window-title`, `scroll-changed`)** | unknown command (verbs absent) | Supported (`ping_envelope_and_data_shape`, `reload_config_emits_reload_and_keeps_panes_and_agents_mid_session`, `scroll_surface_emits_scroll_changed_on_subscribe_stream`) | Supported (additive) |
 <!-- PROTOCOL_COMPAT_MATRIX_END -->
 
 ## Command Contract
@@ -64,7 +65,7 @@ The full API contract lives in `mux/spec/` (`commands.md`, `events.md`); `report
 The socket command set (`Command` enum, `#[serde(tag="cmd", rename_all="kebab-case")]`) is:
 
 ```text
-identify
+identify                 ping                          reload-config
 send                     write-bytes (alias: answer)   read-screen
 wait-for                 run                           vt-state
 new-tab                  new-browser-tab               set-cell-pixels
@@ -89,6 +90,7 @@ agent-send               agent-prompt                  agent-register
 wait-agent-status        wait-ready
 rename-session           layout-export                 layout-export-all
 layout-apply
+set-window-title         clear-window-title
 ```
 
 Notes on the mapping between CLI verbs and socket commands:
@@ -158,6 +160,58 @@ optional `env` object mapping environment variable name → value:
 The shape is pinned by `run_env_shape_and_values_are_not_echoed`,
 `run_env_reaches_target_child_only`, and
 `run_without_env_reply_shape_is_unchanged` in
+`mux-core/tests/wire_contract.rs`.
+
+### Control verbs: ping, reload-config, window-title (issue #213)
+
+Four additive verbs ported from upstream's control-verb batch. None changes
+existing request/reply shapes; `PROTOCOL_VERSION` stays 8 and the
+`identify` capability keys `reload-config`, `window-title` and
+`scroll-changed` advertise them.
+
+`ping` is a cheap liveness probe. Unlike `identify` it returns no session
+metadata:
+
+```json
+{"id":2,"cmd":"ping"}
+{"id":2,"ok":true,"data":{"ok":true,"version":"0.17.2","protocol":8}}
+```
+
+`reload-config` asks attached TUI frontends to re-read the mux config from
+the same source as startup (`MTYX_MUX_CONFIG`, then the platform config
+path) and redraw. It is safe mid-session: panes, PTYs and agent records are
+untouched. Headless servers acknowledge and report the path they would
+load:
+
+```json
+{"id":3,"cmd":"reload-config"}
+{"id":3,"ok":true,"data":{"reloaded":true,"path":"/home/me/.config/mattyx/mux.toml"}}
+```
+
+`set-window-title` / `clear-window-title` ask attached TUI frontends to
+write OSC 0 and OSC 2 sequences to their controlling stdout (display-only;
+C0 controls in `title` are sanitised to spaces). Both reply `{}`:
+
+```json
+{"id":4,"cmd":"set-window-title","title":"hello"}
+{"id":4,"ok":true,"data":{}}
+{"id":5,"cmd":"clear-window-title"}
+{"id":5,"ok":true,"data":{}}
+```
+
+Emitting events on `subscribe` streams: `reload-config` emits
+`config-reload-requested`, the title verbs emit
+`window-title-requested` (empty `title` clears), and every settled PTY
+viewport move (user scrolling, `scroll-surface`, input snapping to the live
+bottom, PTY output that changes the position) emits `scroll-changed` with
+`{surface, offset, at_bottom}`. `scroll-changed` is delivered on
+`subscribe` streams only — mtyx has no per-surface attach forwarder.
+
+The reply shapes are pinned by `ping_envelope_and_data_shape`,
+`reload_config_envelope_and_data_shape`,
+`window_title_commands_return_empty_and_emit_requests`,
+`reload_config_emits_reload_and_keeps_panes_and_agents_mid_session` and
+`scroll_surface_emits_scroll_changed_on_subscribe_stream` in
 `mux-core/tests/wire_contract.rs`.
 
 ### Read-only command shapes (pinned by golden tests)
@@ -271,9 +325,12 @@ Live subscribed event lines are flat objects keyed by `"event"`:
 {"event":"agent-state-changed","surface":2,"previous":"working","state":"done","source":"osc7501","session":null,"agent":"my-agent","message":null,"updated_at_ms":1710000000000,"state_seq":9}
 {"event":"osc-notification","surface":3,"title":"","body":"Build failed"}
 {"event":"notification","surface":3,"id":12,"title":"Build failed","body":"...","timestamp_ms":1710000000000}
+{"event":"config-reload-requested"}
+{"event":"window-title-requested","title":"hello"}
+{"event":"scroll-changed","surface":1,"offset":12,"at_bottom":false}
 ```
 
-`surface-resized` reports the final clamped cell size and is emitted only when the surface size actually changes. `notification` is a durable record (issue #92) — see below; the same shape is used for subscribe-time replay and live delivery, so a client has one parse path.
+`surface-resized` reports the final clamped cell size and is emitted only when the surface size actually changes. `notification` is a durable record (issue #92) — see below; the same shape is used for subscribe-time replay and live delivery, so a client has one parse path. Since issue #213, `config-reload-requested`, `window-title-requested` and `scroll-changed` are subscribe-stream-only events: `config-reload-requested` is emitted by `reload-config`, `window-title-requested` by `set-window-title`/`clear-window-title` (an empty `title` clears), and `scroll-changed` whenever a PTY surface's viewport position changes (`offset` is the scrollbar row offset, `at_bottom` is true when pinned to the live bottom).
 
 ## Durable Notifications and notify-ack
 

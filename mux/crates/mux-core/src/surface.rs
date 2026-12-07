@@ -416,6 +416,10 @@ pub struct PtySurface {
     /// start" cheaply; only ever increases.
     state_seq: std::sync::atomic::AtomicU64,
     size: Mutex<(u16, u16)>,
+    /// Weak handle back to the owning [`Mux`], used by the reader thread
+    /// and the scroll helpers to emit [`MuxEvent`]s after the terminal
+    /// lock is released.
+    mux: Weak<Mux>,
     /// Live output subscribers (attach streams). Guarded by the terminal
     /// lock ordering: the reader thread broadcasts while holding the
     /// terminal lock, and [`Surface::attach_stream`] registers taps under
@@ -645,6 +649,7 @@ impl Surface {
             agent: Mutex::new(None),
             state_seq: std::sync::atomic::AtomicU64::new(0),
             size: Mutex::new((opts.cols, opts.rows)),
+            mux: mux.clone(),
             taps: Mutex::new(Vec::new()),
         }));
 
@@ -671,9 +676,12 @@ impl Surface {
                         Ok(n) => n,
                     };
                     let pty = surface.as_pty().expect("surface reader got non-pty surface");
+                    let mut scroll_changed = None;
                     {
                         let mut term = pty.term.lock().unwrap();
+                        let before = terminal_scroll_position(&term);
                         term.vt_write(&buf[..n]);
+                        let after = terminal_scroll_position(&term);
                         // Issue #88 receipt signal: every chunk the reader
                         // thread applies advances the output epoch, so a
                         // confirmed send waiting on `output_epoch` sees
@@ -695,6 +703,18 @@ impl Surface {
                         }
                         if let Some(pwd) = term.pwd() {
                             *pty.pwd.lock().unwrap() = Some(pwd);
+                        }
+                        if before != after {
+                            scroll_changed = Some(after);
+                        }
+                    }
+                    if let Some((offset, at_bottom)) = scroll_changed {
+                        if let Some(mux) = mux.upgrade() {
+                            mux.emit(MuxEvent::ScrollChanged {
+                                surface: surface.id,
+                                offset,
+                                at_bottom,
+                            });
                         }
                     }
                     {
@@ -941,6 +961,44 @@ impl Surface {
             anyhow::bail!("browser surface does not have a VT terminal");
         };
         Ok(f(&mut pty.term.lock().unwrap()))
+    }
+
+    pub fn scroll_delta(&self, delta: isize) -> anyhow::Result<()> {
+        let Some(pty) = self.as_pty() else {
+            anyhow::bail!("browser surface does not have a VT terminal");
+        };
+        let changed = {
+            let mut term = pty.term.lock().unwrap();
+            let before = terminal_scroll_position(&term);
+            term.scroll_delta(delta);
+            let after = terminal_scroll_position(&term);
+            (before != after).then_some(after)
+        };
+        if let Some((offset, at_bottom)) = changed {
+            if let Some(mux) = pty.mux.upgrade() {
+                mux.emit(MuxEvent::ScrollChanged { surface: self.id, offset, at_bottom });
+            }
+        }
+        Ok(())
+    }
+
+    pub fn scroll_to_bottom(&self) -> anyhow::Result<()> {
+        let Some(pty) = self.as_pty() else {
+            anyhow::bail!("browser surface does not have a VT terminal");
+        };
+        let changed = {
+            let mut term = pty.term.lock().unwrap();
+            let before = terminal_scroll_position(&term);
+            term.scroll_to_bottom();
+            let after = terminal_scroll_position(&term);
+            (before != after).then_some(after)
+        };
+        if let Some((offset, at_bottom)) = changed {
+            if let Some(mux) = pty.mux.upgrade() {
+                mux.emit(MuxEvent::ScrollChanged { surface: self.id, offset, at_bottom });
+            }
+        }
+        Ok(())
     }
 
     pub fn set_default_colors(&self, colors: DefaultColors) {
@@ -1444,5 +1502,12 @@ pub fn classify_osc_notification(title: &str, body: &str) -> crate::AgentState {
         crate::AgentState::Idle
     } else {
         crate::AgentState::Blocked
+    }
+}
+
+fn terminal_scroll_position(term: &Terminal) -> (u64, bool) {
+    match term.scrollbar() {
+        Some(scrollbar) => (scrollbar.offset, !scrollbar.scrolled_back()),
+        None => (0, true),
     }
 }

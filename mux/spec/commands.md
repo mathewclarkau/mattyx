@@ -103,7 +103,7 @@ Params: none.
 Result:
 
 ```text
-object{app:"mtyx",version:string,protocol:uint32,capabilities:object{input-ack:bool,osc7501:bool},session:string,pid:uint32}
+object{app:"mtyx",version:string,protocol:uint32,capabilities:object{input-ack:bool,osc7501:bool,reload-config:bool,window-title:bool,scroll-changed:bool},session:string,pid:uint32}
 ```
 
 Errors:
@@ -126,7 +126,175 @@ Example:
 
 ```json
 {"id":1,"cmd":"identify"}
-{"id":1,"ok":true,"data":{"app":"mtyx","version":"0.1.0","protocol":7,"capabilities":{"input-ack":true},"session":"main","pid":12345}}
+{"id":1,"ok":true,"data":{"app":"mtyx","version":"0.1.0","protocol":8,"capabilities":{"input-ack":true,"osc7501":true,"reload-config":true,"window-title":true,"scroll-changed":true},"session":"main","pid":12345}}
+```
+
+### ping
+
+| Field  | Value             |
+| ------ | ----------------- |
+| name   | `ping`            |
+| status | implemented       |
+| since  | protocol 8 (issue #213, additive) |
+
+Lightweight liveness probe. Unlike `identify`, it returns no session metadata.
+
+Params: none.
+
+Result:
+
+```text
+object{ok:true,version:string,protocol:uint32}
+```
+
+Errors:
+
+| Error              | Condition                  |
+| ------------------ | -------------------------- |
+| `bad request: ...` | Malformed request envelope |
+
+CLI mapping:
+
+| Item         | Value                                                  |
+| ------------ | ------------------------------------------------------ |
+| Verb         | `ping`                                                 |
+| Flags        | none                                                   |
+| Plain stdout | `mtyx version=<version> protocol=<protocol>`           |
+| JSON stdout  | exact result object                                    |
+| Exit codes   | common                                                 |
+
+Example:
+
+```json
+{"id":2,"cmd":"ping"}
+{"id":2,"ok":true,"data":{"ok":true,"version":"0.17.2","protocol":8}}
+```
+
+### reload-config
+
+| Field  | Value             |
+| ------ | ----------------- |
+| name   | `reload-config`   |
+| status | implemented       |
+| since  | protocol 8 (issue #213, additive) |
+
+Requests that attached TUI frontends re-read the mux config from the same source as startup config loading (`MTYX_MUX_CONFIG`, then the platform config path) and redraw. Headless servers acknowledge the command but have no TUI state to update. Safe mid-session: panes, PTYs and agent records are untouched.
+
+Params: none.
+
+Result:
+
+```text
+object{reloaded:true,path:string|null}
+```
+
+Errors:
+
+| Error              | Condition                  |
+| ------------------ | -------------------------- |
+| `bad request: ...` | Malformed request envelope |
+
+CLI mapping:
+
+| Item         | Value                              |
+| ------------ | ---------------------------------- |
+| Verb         | `reload-config`                    |
+| Flags        | none                               |
+| Plain stdout | no output                          |
+| JSON stdout  | exact result object                |
+| Exit codes   | common                             |
+
+Example:
+
+```json
+{"id":3,"cmd":"reload-config"}
+{"id":3,"ok":true,"data":{"reloaded":true,"path":"/home/me/.config/mattyx/mux.toml"}}
+```
+
+### set-window-title
+
+| Field  | Value             |
+| ------ | ----------------- |
+| name   | `set-window-title`|
+| status | implemented       |
+| since  | protocol 8 (issue #213, additive) |
+
+Requests attached TUI frontends to set the outer terminal emulator window title by writing OSC 0 and OSC 2 sequences to their controlling stdout. Display-only; does not change focus or selection.
+
+Params:
+
+| Name    | JSON type | Required/default | Constraints                                      |
+| ------- | --------- | ---------------- | ------------------------------------------------ |
+| `title` | `string`  | required         | C0 controls are sanitized before OSC output      |
+
+Result:
+
+```text
+object{}
+```
+
+Errors:
+
+| Error              | Condition                  |
+| ------------------ | -------------------------- |
+| `bad request: ...` | Malformed request envelope |
+
+CLI mapping:
+
+| Item         | Value                                  |
+| ------------ | -------------------------------------- |
+| Verb         | `set-window-title`                     |
+| Flags        | `--title <title>`                      |
+| Plain stdout | no output                              |
+| JSON stdout  | empty result object                    |
+| Exit codes   | common                                 |
+
+Example:
+
+```json
+{"id":4,"cmd":"set-window-title","title":"hello"}
+{"id":4,"ok":true,"data":{}}
+```
+
+### clear-window-title
+
+| Field  | Value                 |
+| ------ | --------------------- |
+| name   | `clear-window-title`  |
+| status | implemented           |
+| since  | protocol 8 (issue #213, additive) |
+
+Requests attached TUI frontends to restore the default outer terminal window title (the current TUI default is empty).
+
+Params: none.
+
+Result:
+
+```text
+object{}
+```
+
+Errors:
+
+| Error              | Condition                  |
+| ------------------ | -------------------------- |
+| `bad request: ...` | Malformed request envelope |
+
+CLI mapping:
+
+| Item         | Value                          |
+| ------------ | ------------------------------ |
+| Verb         | `clear-window-title`           |
+| Flags        | none                           |
+| Plain stdout | no output                      |
+| JSON stdout  | empty result object            |
+| Exit codes   | common                         |
+
+Example:
+
+```json
+{"id":5,"cmd":"clear-window-title"}
+{"id":5,"ok":true,"data":{}}
 ```
 
 ### list-workspaces
@@ -1667,7 +1835,7 @@ Example:
 | status | implemented      |
 | since  | protocol 5       |
 
-Scrolls a PTY surface viewport by row delta. Negative values scroll up. Positive values scroll down. This changes the terminal viewport state used by `read-screen` and renderers.
+Scrolls a PTY surface viewport by row delta. Negative values scroll up. Positive values scroll down. This changes the terminal viewport state used by `read-screen` and renderers. Since issue #213, a scroll that actually moves the viewport emits a `scroll-changed` event on `subscribe` streams (see `events.md`); a no-op (`delta` 0, or already at the requested edge) emits nothing.
 
 Params:
 
