@@ -288,6 +288,17 @@ SEND
       legacy_host_receipt_rejected instead of silently downgrading;
       oversized confirmed input (over 1 MiB) fails with oversized_input.
 
+WAIT-FOR (issue #212)
+  mtyx wait-for --surface <id> --pattern <regex> --timeout-ms N [--new-only]
+      Blocks until the regex matches the pane's plain text (exit 0), or the
+      timeout elapses (exit 1). By default the WHOLE screen is searched —
+      scrollback included, so a pattern from an earlier turn can match
+      immediately. --new-only ignores everything on screen when the command
+      starts and matches only output produced after it (the search starts at
+      the first row that differs from that snapshot). With --json the reply
+      carries that new text in `text` plus `new_only: true`. An older
+      daemon ignores the flag and runs the full-screen scan.
+
 LAYOUT EXPORT/APPLY (issue #76)
   mtyx layout-export --workspace <name-or-id> --output <file>.json
       Save one workspace's tab/pane/agent-argv topology as versioned JSON
