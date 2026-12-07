@@ -480,6 +480,11 @@ enum Command {
         cols: Option<u16>,
         #[serde(default)]
         rows: Option<u16>,
+        /// Issue #211: extra env for the child, as a JSON object of string →
+        /// string (additive, optional). Reaches only this child; never
+        /// echoed in replies, events, or errors.
+        #[serde(default)]
+        env: Option<BTreeMap<String, String>>,
     },
     /// One-shot VT replay of the surface's current state (base64).
     VtState {
@@ -2264,6 +2269,7 @@ fn handle_command(
             name,
             cols,
             rows,
+            env,
         } => {
             let is_new_ws = new_workspace.unwrap_or(false);
             if pane.is_some() && is_new_ws {
@@ -2284,7 +2290,9 @@ fn handle_command(
             };
             let overrides = crate::SpawnOverrides {
                 command: Some(child_argv),
-                extra_env: Vec::new(),
+                // Issue #211: the injected env reaches this child only —
+                // `spawn_surface` layers overrides onto a per-spawn clone.
+                extra_env: env.map(|m| m.into_iter().collect()).unwrap_or_default(),
                 cwd: cwd.clone(),
             };
             let size = match (cols, rows) {
@@ -3719,8 +3727,24 @@ mod tests {
         let json = r#"{"cmd":"run","argv":["echo","hi"],"new_workspace":true}"#;
         let req: Request = serde_json::from_str(json).unwrap();
         match req.cmd {
-            Command::Run { new_workspace, .. } => {
+            // Issue #211: the legacy (env-less) request stays valid and
+            // deserialises to `None` — additive, no protocol bump.
+            Command::Run { new_workspace, env, .. } => {
                 assert_eq!(new_workspace, Some(true));
+                assert!(env.is_none(), "absent env must default to None");
+            }
+            _ => panic!("wrong variant"),
+        }
+
+        // Issue #211: `env` is an optional string → string object on `run`.
+        let json =
+            r#"{"cmd":"run","argv":["echo","hi"],"env":{"FOO":"bar"},"new_workspace":true}"#;
+        let req: Request = serde_json::from_str(json).unwrap();
+        match req.cmd {
+            Command::Run { env, .. } => {
+                let env = env.expect("env must deserialize");
+                assert_eq!(env.get("FOO").map(String::as_str), Some("bar"));
+                assert_eq!(env.len(), 1);
             }
             _ => panic!("wrong variant"),
         }

@@ -52,6 +52,7 @@ Responses have this shape:
 | **Unconfirmed Input (`mtyx send --no-confirm`, `write-bytes`)** | Supported | Supported | Supported |
 | **Agent Factory Verbs (`agent-register`, `agent-prompt`, `wait-agent-status`)** | Unsupported on pre-v7 daemons; supported on v7 | Supported (`agent_register_shape`, `agent_prompt_shape_and_blocked_gate`) | Supported |
 | **In-band agent status (OSC 7501, `report-agent` source `osc7501`)** | `agent-state-changed` events silently dropped (no `osc7501` source parser) | Supported (`capabilities["osc7501"] == true`, `osc7501_source_value_is_pinned_in_agent_and_workspace_payloads`) | Supported (additive capability) |
+| **Spawn env (`run`.`env`, issue #211)** | ignored — spawns without injection | Supported (`run_env_shape_and_values_are_not_echoed`, `run_env_reaches_target_child_only`) | Supported (additive field) |
 <!-- PROTOCOL_COMPAT_MATRIX_END -->
 
 ## Command Contract
@@ -121,6 +122,41 @@ Notes on the mapping between CLI verbs and socket commands:
 ```json
 {"id":11,"cmd":"move-workspace","workspace":3,"index":0}
 ```
+
+### run — spawn with per-child env (issue #211)
+
+`run` spawns a child process into a new workspace (`new_workspace: true`) or
+an existing pane (`pane`), with a verbatim `argv` (or a shell `command`
+string — exactly one of the two). Since issue #211 it also accepts an
+optional `env` object mapping environment variable name → value:
+
+```json
+{"id":20,"cmd":"run","argv":["sh","-c","echo $FOO"],"env":{"FOO":"bar"},"new_workspace":true}
+```
+
+- Request fields: `argv` *xor* `command`; optional `env` (string → string);
+  `pane` *xor* `new_workspace`; `cwd`, `name`, `cols` + `rows`.
+- Reply is exactly `{"surface","pane","screen","workspace"}` — unchanged
+  by the additive field.
+- The `env` values are **never echoed** in the reply, in events, or in
+  error text.
+- The variables reach **only that child**. Sibling panes spawned later,
+  other surfaces, and the daemon process itself do not receive them.
+- The CLI merges its `--env K=V,K2=V2` flags and its `--env-file <path>`
+  **client-side** into this one object (`--env` overrides `--env-file`;
+  within one source the later entry wins). The daemon never sees a file
+  path, so the file is resolved where `mtyx` runs, not where the daemon
+  runs.
+- `agent start` maps its own `--env` / `--env-file` onto `new-tab.env`, the
+  same object shape.
+- Compatibility: a legacy daemon (protocol ≤ 7) ignores the unknown
+  `run.env` (serde default, no `deny_unknown_fields`) and spawns **without**
+  the injection — additive, so `PROTOCOL_VERSION` does not change.
+
+The shape is pinned by `run_env_shape_and_values_are_not_echoed`,
+`run_env_reaches_target_child_only`, and
+`run_without_env_reply_shape_is_unchanged` in
+`mux-core/tests/wire_contract.rs`.
 
 ### Read-only command shapes (pinned by golden tests)
 
