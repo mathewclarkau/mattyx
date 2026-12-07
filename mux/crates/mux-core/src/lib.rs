@@ -25,6 +25,8 @@ pub mod agent_osc7501;
 pub mod agent_state_classify;
 pub mod layout;
 pub mod platform;
+/// Issue #212: the `wait-for --new-only` match scope (snapshot + diff).
+pub mod screen_baseline;
 pub mod server;
 
 #[cfg(test)]

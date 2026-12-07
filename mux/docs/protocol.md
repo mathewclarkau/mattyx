@@ -53,6 +53,7 @@ Responses have this shape:
 | **Agent Factory Verbs (`agent-register`, `agent-prompt`, `wait-agent-status`)** | Unsupported on pre-v7 daemons; supported on v7 | Supported (`agent_register_shape`, `agent_prompt_shape_and_blocked_gate`) | Supported |
 | **In-band agent status (OSC 7501, `report-agent` source `osc7501`)** | `agent-state-changed` events silently dropped (no `osc7501` source parser) | Supported (`capabilities["osc7501"] == true`, `osc7501_source_value_is_pinned_in_agent_and_workspace_payloads`) | Supported (additive capability) |
 | **Spawn env (`run`.`env`, issue #211)** | ignored — spawns without injection | Supported (`run_env_shape_and_values_are_not_echoed`, `run_env_reaches_target_child_only`) | Supported (additive field) |
+| **Fresh-output wait (`wait-for`.`new_only`, issue #212)** | ignored — scans the full screen, stale scrollback included; its reply lacks `new_only` | Supported (`test_r3_t2_wait_for_new_only_ignores_stale_scrollback`, `test_r3_t1_wait_for_new_only_matches_fresh_output`) | Supported (additive field) |
 <!-- PROTOCOL_COMPAT_MATRIX_END -->
 
 ## Command Contract
@@ -190,6 +191,24 @@ The reply shapes below are pinned by `mux-core/tests/wire_contract.rs`:
 
 Note the asymmetry: `read-screen` returns only `{"text": ...}`; `agent-read`
 returns `{"surface": ..., "text": ...}`.
+
+### wait-for
+
+`wait-for` blocks until a regex matches a PTY surface's plain-text screen — the viewport PLUS every scrollback row still retained — or `timeout_ms` elapses (`0` is a single immediate check). A match replies `{"matched": true, "text": <the searched text>, "elapsed_ms": N}`; a timeout is the error `timeout waiting for pattern` (CLI exit 1); a bad regex fails with `bad regex: ...`.
+
+```json
+{"id":10,"cmd":"wait-for","surface":1,"pattern":"ready> $","timeout_ms":5000}
+{"id":10,"ok":true,"data":{"matched":true,"text":"...","elapsed_ms":143}}
+```
+
+**`new_only` (issue #212, additive).** On a long-lived pane the default scan matches a previous turn's output the instant the verb starts — the stale-scrollback trap. `"new_only": true` (CLI `--new-only`) ignores everything on screen when the call begins and matches only output produced after it: the daemon snapshots the full screen before its first poll and, on every poll, searches the suffix starting at the first row that differs from that snapshot (`mux-core/src/screen_baseline.rs`). Rows that predate the call are never matched; a row rewritten in place (the prompt line the shell echoes a typed command onto, a full-screen app's repaint) is new output from that row down. Scrollback pruning during the wait (libghostty-vt drops whole pages from the top once its byte budget is full) is re-aligned by content, so it never drags stale rows into the scope; anything else that rewrites history (a resize that reflows, a terminal reset, an alternate-screen switch) falls back to the full-screen scan for the rest of the wait. The reply then carries the searched scope in `text` plus the additive key `new_only`:
+
+```json
+{"id":11,"cmd":"wait-for","surface":1,"pattern":"BUILD OK","timeout_ms":30000,"new_only":true}
+{"id":11,"ok":true,"data":{"matched":true,"text":"$ make\nBUILD OK\n$","elapsed_ms":4211,"new_only":true}}
+```
+
+Compatibility: the field is serde-defaulted, so a pre-#212 payload (no `new_only`, or `false`) gets the unchanged full-screen scan and the unchanged reply keys (`matched`, `text`, `elapsed_ms`). A pre-#212 daemon ignores the unknown field and runs that full-screen scan, so its reply lacks `new_only` — a client that asked for `new_only` can detect the downgrade from the reply. `timeout_ms: 0` with `new_only` can only match output that lands between the snapshot and the single check, i.e. it is a "nothing new yet" probe.
 
 ### wait-ready
 

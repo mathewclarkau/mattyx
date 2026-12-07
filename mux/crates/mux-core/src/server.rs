@@ -111,6 +111,7 @@ use serde_json::{json, Value};
 
 use crate::model::{IconName, Screen, State};
 use crate::platform::{self, transport};
+use crate::screen_baseline::ScreenBaseline;
 use crate::{
     assign_short_ids, AttachFrame, DefaultColors, Mux, MuxEvent, Node, PaneId, Rgb, ScreenId,
     SplitDir, SurfaceId, SurfaceKind, WorkspaceId,
@@ -461,6 +462,15 @@ enum Command {
         surface: SurfaceId,
         pattern: String,
         timeout_ms: u64,
+        /// Issue #212: `true` matches only output produced AFTER this call
+        /// started. The daemon snapshots the full screen (scrollback
+        /// included) before its first poll and matches the suffix that is
+        /// new (see [`crate::screen_baseline`]), so a pattern left behind
+        /// by a previous turn cannot false-fire. Absent/false keeps the
+        /// pre-#212 full-screen scan (the wire default, so old requests
+        /// and old daemons behave exactly as before).
+        #[serde(default)]
+        new_only: Option<bool>,
     },
     /// Direct process spawning into a tab or new workspace.
     Run {
@@ -2236,20 +2246,51 @@ fn handle_command(
             let text = surface.try_with_terminal(|t| t.plain_text())??;
             Ok(json!({ "text": text }))
         }
-        Command::WaitFor { surface, pattern, timeout_ms } => {
+        Command::WaitFor { surface, pattern, timeout_ms, new_only } => {
             let surface = get_surface(mux, surface)?;
             require_pty(&surface)?;
             let re = regex::Regex::new(&pattern).map_err(|e| anyhow::anyhow!("bad regex: {e}"))?;
+            // Issue #212: snapshot the screen BEFORE the first poll so the
+            // match can be restricted to output produced after this call
+            // started. `timeout_ms: 0` therefore only ever matches output
+            // that lands between the snapshot and the single check.
+            let baseline = if new_only.unwrap_or(false) {
+                Some(surface.try_with_terminal(|t| {
+                    Ok::<_, anyhow::Error>(ScreenBaseline::capture(
+                        &t.plain_text()?,
+                        t.scrollback_rows(),
+                    ))
+                })??)
+            } else {
+                None
+            };
             let start = std::time::Instant::now();
             let timeout = std::time::Duration::from_millis(timeout_ms);
             loop {
-                let text = surface.try_with_terminal(|t| t.plain_text())??;
-                if re.is_match(&text) {
-                    return Ok(json!({
+                let (text, history_rows) = surface.try_with_terminal(|t| {
+                    Ok::<_, anyhow::Error>((t.plain_text()?, t.scrollback_rows()))
+                })??;
+                let matched = match &baseline {
+                    // Only the suffix new since the snapshot is searched,
+                    // and that suffix is what `text` reports.
+                    Some(baseline) => baseline
+                        .new_output(&text, history_rows)
+                        .filter(|scope| re.is_match(scope))
+                        .map(str::to_owned),
+                    None => re.is_match(&text).then(|| text.clone()),
+                };
+                if let Some(text) = matched {
+                    let mut reply = json!({
                         "matched": true,
                         "text": text,
                         "elapsed_ms": start.elapsed().as_millis() as u64,
-                    }));
+                    });
+                    // Additive reply key, so a client can tell a daemon that
+                    // honoured `new_only` from a pre-#212 one that ignored it.
+                    if baseline.is_some() {
+                        reply["new_only"] = json!(true);
+                    }
+                    return Ok(reply);
                 }
                 let elapsed = start.elapsed();
                 if elapsed >= timeout {

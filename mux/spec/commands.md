@@ -1960,16 +1960,19 @@ Blocks until a regular expression matches the current plain-text screen for a PT
 
 Params:
 
-| Name         | JSON type | Required/default | Constraints                        |
-| ------------ | --------- | ---------------- | ---------------------------------- |
-| `surface`    | `IdRef`   | required         | PTY surface                        |
-| `pattern`    | `string`  | required         | Rust regex syntax                  |
-| `timeout_ms` | `uint64`  | required         | `0` means a single immediate check |
+| Name         | JSON type | Required/default | Constraints                                                             |
+| ------------ | --------- | ---------------- | ---------------------------------------------------------------------- |
+| `surface`    | `IdRef`   | required         | PTY surface                                                            |
+| `pattern`    | `string`  | required         | Rust regex syntax                                                      |
+| `timeout_ms` | `uint64`  | required         | `0` means a single immediate check                                     |
+| `new_only`   | `boolean` | default `false`  | Issue #212: match only output produced after the call (see note below) |
+
+`new_only` (additive, protocol-compatible): the default scan searches the full screen, scrollback included, so a pattern left by an earlier turn matches the instant the call starts. With `new_only: true` the daemon snapshots the screen before its first poll and searches only the suffix that differs from that snapshot (from the first new or rewritten row down); pre-verb rows never match. The reply's `text` is then that new output and the additive key `new_only: true` is present. Omitted or `false` is the pre-#212 behaviour with the pre-#212 reply keys. See `mux/docs/protocol.md` (`wait-for`).
 
 Result:
 
 ```text
-object{matched:true,text:string,elapsed_ms:uint64}
+object{matched:true,text:string,elapsed_ms:uint64,new_only?:true}
 ```
 
 Errors:
@@ -1987,7 +1990,7 @@ CLI mapping:
 | Item         | Value                                               |
 | ------------ | --------------------------------------------------- |
 | Verb         | `wait-for`                                          |
-| Flags        | `--surface <id> --pattern <regex> --timeout-ms <n>` |
+| Flags        | `--surface <id> --pattern <regex> --timeout-ms <n> [--new-only]` |
 | Plain stdout | no output on success                                |
 | JSON stdout  | exact result object                                 |
 | Exit codes   | common; timeout is exit code 1                      |

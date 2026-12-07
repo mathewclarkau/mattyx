@@ -782,6 +782,224 @@ fn test_r3_t2_wait_for_short_timeout_bounded_duration() {
     );
 }
 
+// Issue #212: `wait-for --new-only` — the stale-scrollback trap. A
+// long-lived pane keeps a previous turn's output on screen, so the default
+// full-screen scan false-fires the instant the verb starts.
+const STALE_212: &str = "stale_turn_token_212";
+const FRESH_212: &str = "fresh_turn_token_212";
+
+/// A surface whose SCROLLBACK already shows `STALE_212`, confirmed with
+/// the pre-#212 default scan. The token is printed and then scrolled off
+/// the viewport by 80 filler rows (the headless pane is 40 rows), so it is
+/// only reachable through the scrollback the default scan includes. The
+/// fixture waits for the last filler row (`(?m)^…$`: a bare substring would
+/// match the echoed command line before the command has even run) and lets
+/// the following prompt land, so the token is fully pre-verb output by the
+/// time the test proper starts.
+fn surface_with_stale_token(server: &HeadlessServer, name: &str) -> u64 {
+    let surface = create_workspace_and_surface(server, name);
+    let _ = cli(
+        &server,
+        &[
+            "send",
+            "--surface",
+            &surface.to_string(),
+            "--text",
+            &format!("printf '{STALE_212}\\n'; seq 1 80\n"),
+        ],
+    );
+    let wait = cli(
+        &server,
+        &[
+            "wait-for",
+            "--surface",
+            &surface.to_string(),
+            "--pattern",
+            "(?m)^80$",
+            "--timeout-ms",
+            "3000",
+        ],
+    );
+    assert_eq!(
+        wait.status.code(),
+        Some(0),
+        "fixture: the stale token must be on screen before the test proper"
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    surface
+}
+
+#[test]
+fn test_r3_t2_wait_for_new_only_ignores_stale_scrollback() {
+    let server = HeadlessServer::start("r3-new-only-stale");
+    let surface = surface_with_stale_token(&server, "new-only-stale");
+
+    // `--new-only`: the token is entirely pre-verb output, so the wait
+    // runs out its timeout rather than matching it.
+    let started = Instant::now();
+    let wait = cli(
+        &server,
+        &[
+            "wait-for",
+            "--surface",
+            &surface.to_string(),
+            "--pattern",
+            STALE_212,
+            "--timeout-ms",
+            "400",
+            "--new-only",
+        ],
+    );
+    assert_eq!(
+        wait.status.code(),
+        Some(1),
+        "--new-only must not match output that predates the verb, stderr: {}",
+        String::from_utf8_lossy(&wait.stderr)
+    );
+    assert!(
+        started.elapsed() >= Duration::from_millis(350),
+        "--new-only must wait out the timeout like the default scan"
+    );
+
+    // Default behaviour is UNCHANGED: the same token, same pane, matches.
+    let wait = cli(
+        &server,
+        &[
+            "wait-for",
+            "--surface",
+            &surface.to_string(),
+            "--pattern",
+            STALE_212,
+            "--timeout-ms",
+            "0",
+        ],
+    );
+    assert_eq!(
+        wait.status.code(),
+        Some(0),
+        "default wait-for must still match scrollback, stderr: {}",
+        String::from_utf8_lossy(&wait.stderr)
+    );
+}
+
+#[test]
+fn test_r3_t1_wait_for_new_only_matches_fresh_output() {
+    let server = HeadlessServer::start("r3-new-only-fresh");
+    let surface = surface_with_stale_token(&server, "new-only-fresh");
+
+    // Output that lands AFTER the wait starts (the sleep gives the verb
+    // time to snapshot the screen first).
+    let _ = cli(
+        &server,
+        &[
+            "send",
+            "--surface",
+            &surface.to_string(),
+            "--text",
+            &format!("(sleep 0.7; printf '{FRESH_212}\\n') &\n"),
+        ],
+    );
+    let (out, val) = cli_json(
+        &server,
+        &[
+            "wait-for",
+            "--surface",
+            &surface.to_string(),
+            "--pattern",
+            FRESH_212,
+            "--timeout-ms",
+            "5000",
+            "--new-only",
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "--new-only must match output produced after it started, stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(val["matched"].as_bool(), Some(true));
+    assert_eq!(val["new_only"].as_bool(), Some(true), "reply must echo new_only: {val}");
+    assert!(val.get("elapsed_ms").is_some(), "reply must keep elapsed_ms: {val}");
+    // `text` is the searched scope: the new output, not the stale screen.
+    let text = val["text"].as_str().unwrap_or_default();
+    assert!(text.contains(FRESH_212), "reply text must carry the fresh output: {text:?}");
+    assert!(!text.contains(STALE_212), "reply text must not carry pre-verb output: {text:?}");
+}
+
+#[test]
+fn test_r3_t2_wait_for_default_reply_and_payload_unchanged() {
+    let server = HeadlessServer::start("r3-new-only-default");
+    let surface = surface_with_stale_token(&server, "new-only-default");
+
+    // Default reply: exactly the pre-#212 keys — no `new_only`.
+    let (out, val) = cli_json(
+        &server,
+        &[
+            "wait-for",
+            "--surface",
+            &surface.to_string(),
+            "--pattern",
+            STALE_212,
+            "--timeout-ms",
+            "0",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let mut keys: Vec<&str> =
+        val.as_object().map(|o| o.keys().map(String::as_str).collect()).unwrap_or_default();
+    keys.sort_unstable();
+    assert_eq!(keys, vec!["elapsed_ms", "matched", "text"], "default reply keys drifted: {val}");
+
+    // An explicit `--new-only=false` is the default scan too.
+    let wait = cli(
+        &server,
+        &[
+            "wait-for",
+            "--surface",
+            &surface.to_string(),
+            "--pattern",
+            STALE_212,
+            "--timeout-ms",
+            "0",
+            "--new-only=false",
+        ],
+    );
+    assert_eq!(wait.status.code(), Some(0), "--new-only=false must keep the default scan");
+
+    // Wire level: the pre-#212 payload (no `new_only`) still matches, the
+    // additive field restricts the scan, and `false` is the default.
+    let legacy = ipc_call(
+        &server,
+        &json!({"id": 1, "cmd": "wait-for", "surface": surface, "pattern": STALE_212, "timeout_ms": 0}),
+    )
+    .unwrap();
+    assert_eq!(legacy["ok"], json!(true), "{legacy}");
+    assert_eq!(legacy["data"]["matched"], json!(true));
+    assert!(legacy["data"].get("new_only").is_none(), "{legacy}");
+
+    let fresh_only = ipc_call(
+        &server,
+        &json!({"id": 2, "cmd": "wait-for", "surface": surface, "pattern": STALE_212, "timeout_ms": 0, "new_only": true}),
+    )
+    .unwrap();
+    assert_eq!(
+        fresh_only["ok"],
+        json!(false),
+        "stale token must not match: {fresh_only}"
+    );
+    assert_eq!(fresh_only["error"], json!("timeout waiting for pattern"));
+
+    let opted_out = ipc_call(
+        &server,
+        &json!({"id": 3, "cmd": "wait-for", "surface": surface, "pattern": STALE_212, "timeout_ms": 0, "new_only": false}),
+    )
+    .unwrap();
+    assert_eq!(opted_out["ok"], json!(true), "{opted_out}");
+    assert_eq!(opted_out["data"]["matched"], json!(true));
+    assert!(opted_out["data"].get("new_only").is_none(), "{opted_out}");
+}
+
 // ============================================================================
 // Feature 4: R4 (Direct Process Spawning `run`)
 // ============================================================================
