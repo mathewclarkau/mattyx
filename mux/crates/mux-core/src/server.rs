@@ -99,6 +99,26 @@
 //! - `legacy_host_receipt_rejected` — emitted by the CLIENT-side gate
 //!   when the daemon lacks `input-ack`; documented here as part of the
 //!   capability contract (this server never emits it).
+//!
+//! ## Control verbs (issue #213)
+//!
+//! Four additive verbs ported from upstream's control-verb batch:
+//!
+//! - `ping` — cheap liveness probe (`{ok, version, protocol}`), no
+//!   session metadata.
+//! - `reload-config` — asks attached TUI frontends to re-read the mux
+//!   config (`MTYX_MUX_CONFIG`, then the platform config path) and
+//!   redraw; panes and agents are untouched. Replies
+//!   `{reloaded, path}`.
+//! - `set-window-title` / `clear-window-title` — ask attached TUI
+//!   frontends to write OSC 0/2 to their controlling stdout.
+//!
+//! `reload-config` emits [`MuxEvent::ConfigReloadRequested`]; the title
+//! verbs emit [`MuxEvent::WindowTitleRequested`]; PTY viewport moves
+//! emit [`MuxEvent::ScrollChanged`] on `subscribe` streams. All three
+//! events are additive, so `PROTOCOL_VERSION` stays 8; peers discover
+//! the verbs through the `identify` capability keys `reload-config`,
+//! `window-title` and `scroll-changed`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Write};
@@ -159,6 +179,21 @@ pub const CAP_INPUT_ACK: &str = "input-ack";
 /// pane pty output and publishes it as the highest-authority
 /// `AgentStateSource` tier (wire value `osc7501`).
 pub const CAP_OSC_7501: &str = "osc7501";
+
+/// Issue #213: the reload-config capability key in the `identify`
+/// response's `capabilities` object. A daemon reporting it implements the
+/// additive `reload-config` verb (ask attached TUIs to re-read config).
+pub const CAP_RELOAD_CONFIG: &str = "reload-config";
+
+/// Issue #213: the window-title capability key in the `identify`
+/// response's `capabilities` object. A daemon reporting it implements the
+/// additive `set-window-title`/`clear-window-title` verbs.
+pub const CAP_WINDOW_TITLE: &str = "window-title";
+
+/// Issue #213: the scroll-changed capability key in the `identify`
+/// response's `capabilities` object. A daemon reporting it emits
+/// `scroll-changed` on `subscribe` streams.
+pub const CAP_SCROLL_CHANGED: &str = "scroll-changed";
 
 /// True when an `identify` response's `data` advertises the input-ACK
 /// capability (issue #88).
@@ -374,6 +409,16 @@ struct Request {
 #[serde(tag = "cmd", rename_all = "kebab-case")]
 enum Command {
     Identify,
+    /// Issue #213: cheap daemon liveness probe.
+    Ping,
+    /// Issue #213: ask attached TUI frontends to re-read the mux config.
+    ReloadConfig,
+    /// Issue #213: ask attached TUI frontends to set their window title.
+    SetWindowTitle {
+        title: String,
+    },
+    /// Issue #213: ask attached TUI frontends to clear their window title.
+    ClearWindowTitle,
     ListWorkspaces,
     Send {
         surface: SurfaceId,
@@ -1202,6 +1247,26 @@ pub fn serve(mux: Arc<Mux>, path: Option<PathBuf>) -> anyhow::Result<PathBuf> {
             .spawn(move || handle_connection(mux, stream));
     })?;
     Ok(path)
+}
+
+/// Issue #213: render `title` as the OSC 0 + OSC 2 sequence a frontend
+/// writes to its controlling stdout to set the host terminal window
+/// title (`clear-window-title` passes `""`). C0 controls and DEL are
+/// replaced with spaces so a title can never terminate the OSC string
+/// early (`ESC`, `BEL`) or inject other control sequences.
+pub fn window_title_osc(title: &str) -> Vec<u8> {
+    let title = sanitize_window_title(title);
+    format!("\x1b]0;{title}\x07\x1b]2;{title}\x07").into_bytes()
+}
+
+fn sanitize_window_title(title: &str) -> String {
+    title
+        .chars()
+        .map(|ch| match ch {
+            '\u{00}'..='\u{1f}' | '\u{7f}' => ' ',
+            _ => ch,
+        })
+        .collect()
 }
 
 /// Issue #86: the exact JSON denial written on a rejected control
@@ -2046,10 +2111,36 @@ fn handle_command(
             // (see require_input_ack_capability). Issue #176: the
             // additive `osc7501` capability names OSC 7501 in-band
             // agent-status capture (F2: no PROTOCOL_VERSION bump).
-            "capabilities": { CAP_INPUT_ACK: true, CAP_OSC_7501: true },
+            "capabilities": {
+                CAP_INPUT_ACK: true,
+                CAP_OSC_7501: true,
+                CAP_RELOAD_CONFIG: true,
+                CAP_WINDOW_TITLE: true,
+                CAP_SCROLL_CHANGED: true,
+            },
             "session": mux.session_name(),
             "pid": std::process::id(),
         })),
+        Command::Ping => Ok(json!({
+            "ok": true,
+            "version": crate::VERSION,
+            "protocol": PROTOCOL_VERSION,
+        })),
+        Command::ReloadConfig => {
+            mux.emit(MuxEvent::ConfigReloadRequested);
+            Ok(json!({
+                "reloaded": true,
+                "path": platform::config_path().map(|path| path.display().to_string()),
+            }))
+        }
+        Command::SetWindowTitle { title } => {
+            mux.emit(MuxEvent::WindowTitleRequested(title));
+            Ok(json!({}))
+        }
+        Command::ClearWindowTitle => {
+            mux.emit(MuxEvent::WindowTitleRequested(String::new()));
+            Ok(json!({}))
+        }
         Command::ListWorkspaces => Ok(mux.with_state(workspaces_json)),
         Command::GetResolvedConfig => Ok(mux.resolved_chrome().unwrap_or_else(|| json!({}))),
         Command::Send {
@@ -2696,7 +2787,7 @@ fn handle_command(
         Command::ScrollSurface { surface, delta } => {
             let surface = get_surface(mux, surface)?;
             require_pty(&surface)?;
-            surface.try_with_terminal(|t| t.scroll_delta(delta))?;
+            surface.scroll_delta(delta)?;
             Ok(json!({}))
         }
         Command::ReportAgent { surface, state, source, session, agent, message } => {
@@ -3209,6 +3300,18 @@ fn handle_command(
                         MuxEvent::Status(message) => {
                             json!({"event": "status", "message": message})
                         }
+                        MuxEvent::ConfigReloadRequested => {
+                            json!({"event": "config-reload-requested"})
+                        }
+                        MuxEvent::WindowTitleRequested(title) => {
+                            json!({"event": "window-title-requested", "title": title})
+                        }
+                        MuxEvent::ScrollChanged { surface, offset, at_bottom } => json!({
+                            "event": "scroll-changed",
+                            "surface": surface,
+                            "offset": offset,
+                            "at_bottom": at_bottom,
+                        }),
                         MuxEvent::TreeChanged => json!({"event": "tree-changed"}),
                         MuxEvent::Empty => json!({"event": "empty"}),
                         MuxEvent::AgentStateChanged { surface, previous, report } => json!({
@@ -3863,6 +3966,17 @@ mod tests {
         assert_eq!(
             classify_write_bytes_audit(true, Some("operator-hatch"), None, Some(501), true),
             WriteBytesAudit::Unattested
+        );
+    }
+
+    /// Issue #213: `window_title_osc` writes OSC 0 and OSC 2, BEL
+    /// terminated, and strips C0/DEL controls from the title.
+    #[test]
+    fn window_title_osc_uses_osc_0_and_2_and_strips_controls() {
+        assert_eq!(window_title_osc("hello").as_slice(), b"\x1b]0;hello\x07\x1b]2;hello\x07");
+        assert_eq!(
+            window_title_osc("a\x1bb\x07c").as_slice(),
+            b"\x1b]0;a b c\x07\x1b]2;a b c\x07"
         );
     }
 }

@@ -37,6 +37,16 @@ pub enum MuxEvent {
     TitleChanged(SurfaceId),
     Bell(SurfaceId),
     Status(String),
+    /// A frontend should reload its local mux configuration and redraw.
+    ConfigReloadRequested,
+    /// A frontend should set its host terminal window title. Empty clears it.
+    WindowTitleRequested(String),
+    /// A PTY surface viewport moved within its scrollback.
+    ScrollChanged {
+        surface: SurfaceId,
+        offset: u64,
+        at_bottom: bool,
+    },
     /// The workspace/screen/pane/tab tree changed (from any frontend or
     /// the control socket).
     TreeChanged,
@@ -168,7 +178,7 @@ pub struct Mux {
     subscribers: Mutex<Vec<SyncSender<MuxEvent>>>,
     next_id: AtomicU64,
     next_active_at: AtomicU64,
-    surface_options: SurfaceOptions,
+    surface_options: Mutex<SurfaceOptions>,
     browser_runtime: Mutex<Option<Arc<BrowserRuntime>>>,
     cell_pixels: Mutex<(u16, u16)>,
     default_colors: Mutex<DefaultColors>,
@@ -249,7 +259,7 @@ impl Mux {
             subscribers: Mutex::new(Vec::new()),
             next_id: AtomicU64::new(1),
             next_active_at: AtomicU64::new(1),
-            surface_options,
+            surface_options: Mutex::new(surface_options),
             browser_runtime: Mutex::new(None),
             cell_pixels: Mutex::new((8, 16)),
             default_colors: Mutex::new(DefaultColors::default()),
@@ -335,7 +345,7 @@ impl Mux {
         overrides: Option<&SpawnOverrides>,
     ) -> anyhow::Result<Arc<Surface>> {
         let id = self.next_id();
-        let mut opts = self.surface_options.clone();
+        let mut opts = self.surface_options.lock().unwrap().clone();
         // New panes inherit the daemon's *current* live socket path (issue #63
         // AC4): existing panes keep what they got at spawn; panes spawned
         // after a rename get the new path.
@@ -377,7 +387,7 @@ impl Mux {
         size: Option<(u16, u16)>,
     ) -> anyhow::Result<Arc<Surface>> {
         let id = self.next_id();
-        let mut opts = self.surface_options.clone();
+        let mut opts = self.surface_options.lock().unwrap().clone();
         self.refresh_socket_env(&mut opts);
         opts.remote = Some(remote);
         if let Some((cols, rows)) = size {
@@ -395,7 +405,7 @@ impl Mux {
         size: Option<(u16, u16)>,
     ) -> Arc<Surface> {
         let id = self.next_id();
-        let mut opts = self.surface_options.clone();
+        let mut opts = self.surface_options.lock().unwrap().clone();
         self.refresh_socket_env(&mut opts);
         let size = size.unwrap_or((opts.cols, opts.rows));
         let cell_pixels = *self.cell_pixels.lock().unwrap();
@@ -410,7 +420,8 @@ impl Mux {
         if let Some(existing) = runtime.as_ref().filter(|existing| !existing.is_closed()) {
             return Ok(existing.clone());
         }
-        let created = BrowserRuntime::connect(&self.surface_options)?;
+        let opts = self.surface_options.lock().unwrap().clone();
+        let created = BrowserRuntime::connect(&opts)?;
         *runtime = Some(created.clone());
         Ok(created)
     }
@@ -476,12 +487,19 @@ impl Mux {
         self.state.lock().unwrap().surfaces.len()
     }
 
+    /// Tear the session down: snapshot (if persistence is on), retire
+    /// every surface, and stop the browser runtime. Retiring runs the same
+    /// per-surface purge the close paths run (issue #217,
+    /// [`Self::purge_surface_rows`]) before the kill, so the session's
+    /// agent registrations and durable notification rows, including every
+    /// client's read marks, do not outlive it.
     pub fn shutdown(&self) {
         if self.persistence_enabled.swap(false, Ordering::AcqRel) {
             self.write_snapshot();
         }
         let surfaces = self.state.lock().unwrap().surfaces.values().cloned().collect::<Vec<_>>();
-        for surface in surfaces {
+        for surface in &surfaces {
+            self.purge_surface_rows(surface);
             surface.kill();
         }
         if let Some(runtime) = self.browser_runtime.lock().unwrap().take() {
@@ -1125,6 +1143,13 @@ reattaching to remote session {session_id} on {host} \
         }
     }
 
+    /// Update options used for future surface/browser launches.
+    pub fn update_surface_options(&self, update: impl FnOnce(&mut SurfaceOptions)) {
+        let mut options = self.surface_options.lock().unwrap();
+        update(&mut options);
+        options.browser_session_name = self.session_name();
+    }
+
     /// The resolved presentation chrome this server process loaded, if it
     /// has registered one. Returned to thin-client attaches by the
     /// `get-resolved-config` control-socket verb so a local `Overlay` can
@@ -1588,7 +1613,7 @@ reattaching to remote session {session_id} on {host} \
             (pane_id, size)
         };
         let id = self.next_id();
-        let mut opts = self.surface_options.clone();
+        let mut opts = self.surface_options.lock().unwrap().clone();
         self.refresh_socket_env(&mut opts);
         let size = size.unwrap_or((opts.cols, opts.rows));
         let cell_pixels = *self.cell_pixels.lock().unwrap();
@@ -1750,35 +1775,38 @@ reattaching to remote session {session_id} on {host} \
 
     /// Close one tab. When it was the pane's last tab, the pane collapses
     /// out of its split tree (and emptied screens/workspaces are removed).
+    /// Issue #217: the single-tab spelling of [`Self::close_surfaces`], so
+    /// every way a surface leaves the tree is purged exactly the same way.
     pub fn close_surface(&self, target: SurfaceId) {
-        let (removed, empty) = {
-            let mut state = self.state.lock().unwrap();
-            (remove_surface(&mut state, target), state.workspaces.is_empty())
-        };
-        if let Some(surface) = removed {
-            surface.kill();
-            self.emit(MuxEvent::TreeChanged);
-        }
-        if empty {
-            self.emit(MuxEvent::Empty);
-        }
+        self.close_surfaces(vec![target]);
     }
 
-    /// Close every surface in `tabs` (helper for pane/screen/workspace
-    /// close). Emits events outside the lock.
+    /// Close every surface in `tabs` (helper for tab/pane/screen/workspace
+    /// close): the ONE point a surface leaves the tree. Emits events
+    /// outside the lock.
+    ///
+    /// Issue #217: the purge of a surface's rows (see
+    /// [`Self::purge_surface_rows`]) and its removal from the tree happen
+    /// under the same state lock, purge first — so once a surface is gone
+    /// from the tree its named-agent registration and durable notification
+    /// rows (the ring plus every client's read mark) are gone too, never a
+    /// step behind. The child is torn down once the lock is released.
     fn close_surfaces(&self, tabs: Vec<SurfaceId>) {
         let (removed, empty) = {
             let mut state = self.state.lock().unwrap();
             let mut removed = Vec::new();
             for surface in tabs {
-                if let Some(surface) = remove_surface(&mut state, surface) {
-                    removed.push(surface);
-                }
+                let Some(live) = state.surfaces.get(&surface).cloned() else {
+                    continue;
+                };
+                self.purge_surface_rows(&live);
+                remove_surface(&mut state, surface);
+                removed.push(live);
             }
             (removed, state.workspaces.is_empty())
         };
         if !removed.is_empty() {
-            for surface in removed {
+            for surface in &removed {
                 surface.kill();
             }
             self.emit(MuxEvent::TreeChanged);
@@ -1786,6 +1814,22 @@ reattaching to remote session {session_id} on {host} \
         if empty {
             self.emit(MuxEvent::Empty);
         }
+    }
+
+    /// Issue #217: drop every row a surface owns outside the tree, for a
+    /// surface that is closing, being reaped, or torn down with the
+    /// session. Sealing it ([`Surface::seal`]) drops its named-agent
+    /// registration — the name is reusable at once — and stops its reader
+    /// thread feeding any further agent/notification rows; the purge then
+    /// removes its durable notification ring and every client's read mark
+    /// for it. Sealing first is what makes the purge final: nothing can
+    /// write a row for the surface afterwards.
+    ///
+    /// Cheap, and safe under the state lock: the notification locks it
+    /// takes are never held while acquiring the state lock.
+    fn purge_surface_rows(&self, surface: &Surface) {
+        surface.seal();
+        self.forget_surface_notifications(surface.id);
     }
 
     /// Close a pane and every tab in it.
@@ -2196,10 +2240,13 @@ reattaching to remote session {session_id} on {host} \
     }
 
     /// Drop a surface's notification ring and every client's read mark for
-    /// it (called when the surface leaves the tree, so a long-lived daemon
-    /// does not retain rings for panes that no longer exist). Read marks
-    /// for OTHER panes are untouched, and the global id sequence is never
-    /// rewound.
+    /// it, so a long-lived daemon does not retain rows for panes that no
+    /// longer exist. Issue #217: run for EVERY surface that leaves the tree
+    /// (via [`Self::purge_surface_rows`], the close / reap / shutdown
+    /// choke point) — previously only the reader thread's exit path called
+    /// it, so an explicitly closed pane's rows lived on until (and unless)
+    /// its child's EOF was observed. Read marks for OTHER panes are
+    /// untouched, and the global id sequence is never rewound.
     fn forget_surface_notifications(&self, surface: SurfaceId) {
         self.notifications.lock().unwrap().remove(&surface);
         let mut reads = self.notification_reads.lock().unwrap();
@@ -2738,8 +2785,16 @@ reattaching to remote session {session_id} on {host} \
     }
 
     /// Called by a surface's reader thread when its child exits. The mux
-    /// reaps the surface out of the tree itself, so frontends only need to
-    /// drop their render state.
+    /// reaps the surface out of the tree itself (through the issue #217
+    /// close choke point, which purges the surface's agent registration
+    /// and notification rows), so frontends only need to drop their render
+    /// state.
+    ///
+    /// The explicit notification purge stays as a safety net: a surface
+    /// that left `state.surfaces` WITHOUT going through `close_surfaces`
+    /// (the never-attached spawn-failure paths, which only `kill`) may
+    /// still own rows its reader wrote before it was sealed; they are
+    /// dropped here.
     pub fn surface_exited(&self, id: SurfaceId) {
         self.close_surface(id);
         self.forget_surface_notifications(id);
@@ -4996,6 +5051,323 @@ mod tests {
         assert!(mux.notifications_for(7).is_empty());
         assert_eq!(mux.client_read_mark("d", 7), None);
         assert_eq!(mux.notifications_for(8).len(), 1);
+    }
+
+    // ---- Issue #217: a closed surface's agent/notification rows are purged ----
+
+    /// The `agent-register` handler's registration: a unique name at HOOK
+    /// authority. (The duplicate-name scan it runs first is exercised over
+    /// the socket in `tests/close_purge.rs`.)
+    fn register_named_agent(mux: &Arc<Mux>, surface: SurfaceId, name: &str) {
+        let (state, session, message) = match mux.surface(surface).and_then(|s| s.agent_report()) {
+            Some(report) => (report.state, report.session, report.message),
+            None => (AgentState::Unknown, None, None),
+        };
+        mux.report_agent(
+            surface,
+            state,
+            AgentStateSource::Hook,
+            session,
+            Some(name.to_string()),
+            message,
+        )
+        .unwrap();
+    }
+
+    /// Fixture for the close-path purge tests: two workspaces. The first
+    /// ("doomed") carries the named agent `worker` plus two durable
+    /// notifications, with read marks from two clients (a partial ack and an
+    /// ack-all); the second ("keeper") has one notification and is the
+    /// untouched control. Returns both surfaces and the doomed workspace.
+    fn purge_fixture(mux: &Arc<Mux>) -> (Arc<Surface>, Arc<Surface>, WorkspaceId) {
+        let named = mux.new_workspace(Some("doomed".into()), None).unwrap();
+        let survivor = mux.new_workspace(Some("keeper".into()), None).unwrap();
+        let doomed_ws =
+            mux.with_state(|s| s.workspaces.iter().find(|ws| ws.name == "doomed").unwrap().id);
+        register_named_agent(mux, named.id, "worker");
+        assert_eq!(mux.resolve_agent_target("worker").unwrap(), named.id);
+        let first = mux.record_notification(named.id, String::new(), "first".into());
+        mux.record_notification(named.id, String::new(), "second".into());
+        mux.record_notification(survivor.id, String::new(), "kept".into());
+        mux.ack_notifications("alice", Some(named.id), Some(first.id));
+        mux.ack_notifications("bob", Some(named.id), None);
+        assert_eq!(mux.client_read_mark("alice", named.id), Some(first.id));
+        assert_eq!(mux.notifications_for(named.id).len(), 2);
+        (named, survivor, doomed_ws)
+    }
+
+    /// Issue #217: nothing references `named` any more — `list_agents`
+    /// (what the `list-agents` verb reads) has no row for it and its name
+    /// no longer resolves; a handle kept past the close (a frontend's, a
+    /// waiter's) is sealed and sees no report; its notification ring and
+    /// BOTH clients' read marks are gone. The keeper's own rows must survive.
+    fn assert_rows_purged(mux: &Arc<Mux>, named: &Arc<Surface>, keeper: &Arc<Surface>) {
+        let agents = mux.list_agents(None, None);
+        assert!(
+            agents.iter().all(|(id, report)| {
+                *id != named.id && report.agent.as_deref() != Some("worker")
+            }),
+            "ghost agent rows after close: {agents:?}"
+        );
+        assert!(
+            mux.resolve_agent_target("worker").is_err(),
+            "a closed pane's name must not resolve"
+        );
+        assert!(named.is_closed(), "a handle kept past the close must be sealed");
+        assert_eq!(named.agent_report(), None, "a closed surface keeps no agent report");
+
+        assert!(mux.notifications_for(named.id).is_empty(), "the closed pane's ring survived");
+        assert!(
+            mux.all_notifications().iter().all(|r| r.surface != named.id),
+            "the closed pane's rows are still listed"
+        );
+        assert_eq!(mux.client_read_mark("alice", named.id), None, "partial-ack mark survived");
+        assert_eq!(mux.client_read_mark("bob", named.id), None, "ack-all mark survived");
+        assert_eq!(mux.unread_notifications("alice", None).len(), 1, "only the keeper's row");
+
+        assert_eq!(mux.notifications_for(keeper.id).len(), 1, "other panes are untouched");
+    }
+
+    /// Issue #217: the name is reusable at once — the scan `agent-register`
+    /// runs before registering finds no holder, and a fresh pane registered
+    /// under the name is the one the name resolves to.
+    fn assert_name_reusable(mux: &Arc<Mux>) -> SurfaceId {
+        let fresh = mux.new_tab(None, None, None).unwrap();
+        let holder = mux
+            .list_agents(None, None)
+            .into_iter()
+            .find(|(id, report)| *id != fresh.id && report.agent.as_deref() == Some("worker"));
+        assert!(holder.is_none(), "the closed pane still holds the name: {holder:?}");
+        register_named_agent(mux, fresh.id, "worker");
+        assert_eq!(
+            mux.resolve_agent_target("worker").unwrap(),
+            fresh.id,
+            "the reused name must address the new pane"
+        );
+        let named_worker = mux
+            .list_agents(None, None)
+            .into_iter()
+            .filter(|(_, report)| report.agent.as_deref() == Some("worker"))
+            .count();
+        assert_eq!(named_worker, 1, "exactly one registration after reuse");
+        fresh.id
+    }
+
+    /// Poll until `cond` holds or the budget runs out (the reader thread's
+    /// EOF handling is asynchronous).
+    fn wait_until(timeout: std::time::Duration, mut cond: impl FnMut() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        while !cond() {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        true
+    }
+
+    /// Tab close: a sibling tab keeps the pane alive, so this is the
+    /// `close-surface` path on its own.
+    #[test]
+    fn close_surface_purges_agent_and_notification_rows() {
+        let mux = test_mux();
+        let (named, survivor, _) = purge_fixture(&mux);
+        let pane = mux.with_state(|s| s.pane_of(named.id).unwrap());
+        mux.new_tab(Some(pane), None, None).unwrap();
+        mux.close_surface(named.id);
+        mux.with_state(|s| assert!(s.panes.contains_key(&pane), "the sibling tab keeps the pane"));
+        assert_rows_purged(&mux, &named, &survivor);
+        assert_name_reusable(&mux);
+    }
+
+    /// Pane close (`close-pane`).
+    #[test]
+    fn close_pane_purges_agent_and_notification_rows() {
+        let mux = test_mux();
+        let (named, survivor, _) = purge_fixture(&mux);
+        let pane = mux.with_state(|s| s.pane_of(named.id).unwrap());
+        mux.close_pane(pane);
+        mux.with_state(|s| assert!(!s.panes.contains_key(&pane)));
+        assert_rows_purged(&mux, &named, &survivor);
+        assert_name_reusable(&mux);
+    }
+
+    /// Screen close (`close-screen`).
+    #[test]
+    fn close_screen_purges_agent_and_notification_rows() {
+        let mux = test_mux();
+        let (named, survivor, _) = purge_fixture(&mux);
+        let pane = mux.with_state(|s| s.pane_of(named.id).unwrap());
+        let screen_id = mux.with_state(|s| {
+            let (wi, si) = s.screen_of(pane).unwrap();
+            s.workspaces[wi].screens[si].id
+        });
+        assert!(mux.close_screen(screen_id));
+        assert_rows_purged(&mux, &named, &survivor);
+        assert_name_reusable(&mux);
+    }
+
+    /// Workspace close (`close-workspace`).
+    #[test]
+    fn close_workspace_purges_agent_and_notification_rows() {
+        let mux = test_mux();
+        let (named, survivor, doomed_ws) = purge_fixture(&mux);
+        assert!(mux.close_workspace(doomed_ws));
+        mux.with_state(|s| assert!(s.workspaces.iter().all(|ws| ws.id != doomed_ws)));
+        assert_rows_purged(&mux, &named, &survivor);
+        assert_name_reusable(&mux);
+    }
+
+    /// Session gc: tearing the session down purges EVERY surface's rows —
+    /// no agent registration, notification ring or read mark outlives it.
+    #[test]
+    fn shutdown_purges_agent_and_notification_rows() {
+        let mux = test_mux();
+        let (named, survivor, _) = purge_fixture(&mux);
+        register_named_agent(&mux, survivor.id, "keeper-agent");
+        mux.shutdown();
+        assert!(mux.list_agents(None, None).is_empty(), "no agent outlives the session");
+        assert!(mux.all_notifications().is_empty(), "no notification row outlives the session");
+        for client in ["alice", "bob"] {
+            for surface in [named.id, survivor.id] {
+                assert_eq!(mux.client_read_mark(client, surface), None, "read mark survived");
+            }
+        }
+        assert!(named.is_closed() && survivor.is_closed(), "every surface is sealed");
+        assert_eq!(named.agent_report(), None);
+        assert_eq!(survivor.agent_report(), None);
+    }
+
+    /// The reap path — a child that exits on its own — reaches the same
+    /// choke point from the reader thread's `surface_exited`: signalled
+    /// directly here, with no mux close call involved.
+    #[test]
+    #[cfg(unix)]
+    fn surface_exit_reap_purges_agent_and_notification_rows() {
+        let mux = Mux::new(
+            "test-reap-purge",
+            SurfaceOptions {
+                command: Some(vec![
+                    "/bin/sh".to_string(),
+                    "-c".to_string(),
+                    "exec sleep 30".to_string(),
+                ]),
+                ..Default::default()
+            },
+        );
+        let (named, survivor, _) = purge_fixture(&mux);
+        let pid = named.child_pid().unwrap();
+        assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) }, 0);
+        assert!(
+            wait_until(std::time::Duration::from_secs(10), || {
+                !mux.with_state(|s| s.surfaces.contains_key(&named.id))
+            }),
+            "the exited surface was not reaped"
+        );
+        assert!(named.is_dead());
+        assert_rows_purged(&mux, &named, &survivor);
+        assert_name_reusable(&mux);
+    }
+
+    /// The seal: a report racing in after the close is refused, not applied.
+    #[test]
+    fn closed_surface_refuses_further_agent_reports() {
+        let mux = test_mux();
+        let surface = mux.new_workspace(None, None).unwrap();
+        register_named_agent(&mux, surface.id, "worker");
+        assert!(!surface.is_closed());
+        surface.kill();
+        assert!(surface.is_closed());
+        assert_eq!(surface.agent_report(), None);
+        // Any tier, any name: nothing re-registers on a closed surface ...
+        assert_eq!(
+            surface.set_agent_report(
+                AgentState::Working,
+                AgentStateSource::Hook,
+                None,
+                Some("worker".into()),
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            mux.report_surface_agent(
+                &surface,
+                AgentState::Working,
+                AgentStateSource::Osc7501,
+                None,
+                None,
+                None
+            ),
+            None
+        );
+        assert_eq!(surface.agent_report(), None);
+    }
+
+    /// The seal, end to end: output a closed pane's child emits while dying
+    /// must not re-create rows or publish agent/notification events for the
+    /// dead id. The child prints an OSC 9 notification on SIGTERM, so those
+    /// bytes land AFTER the close sealed the surface and BEFORE the reader
+    /// observes EOF; subscribers hear nothing but the exit.
+    #[test]
+    #[cfg(unix)]
+    fn reader_output_after_close_does_not_resurrect_rows() {
+        let mux = Mux::new(
+            "test-close-seal",
+            SurfaceOptions {
+                command: Some(vec![
+                    "/bin/sh".to_string(),
+                    "-c".to_string(),
+                    "trap 'printf \"\\033]9;late\\007\"; exit 0' TERM; \
+                     printf '\\033]9;early\\007'; sleep 30"
+                        .to_string(),
+                ]),
+                ..Default::default()
+            },
+        );
+        let surface = mux.new_workspace(None, None).unwrap();
+        assert!(
+            wait_until(std::time::Duration::from_secs(10), || {
+                mux.notifications_for(surface.id).len() == 1
+            }),
+            "the pre-close notification was not recorded"
+        );
+        register_named_agent(&mux, surface.id, "worker");
+        let events = mux.subscribe();
+        let pane = mux.with_state(|s| s.pane_of(surface.id).unwrap());
+        mux.close_pane(pane);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            match events.recv_timeout(remaining) {
+                Ok(MuxEvent::SurfaceExited(id)) if id == surface.id => break,
+                Ok(MuxEvent::AgentStateChanged { surface: s, .. }) if s == surface.id => {
+                    panic!("a closed pane published an agent-state change")
+                }
+                Ok(MuxEvent::OscNotification { surface: s, .. }) if s == surface.id => {
+                    panic!("a closed pane published a notification")
+                }
+                Ok(_) => continue,
+                Err(_) => panic!("the closed pane's exit was never observed"),
+            }
+        }
+        // Everything the reader published precedes its exit event; nothing
+        // may be queued behind it either.
+        while let Ok(event) = events.try_recv() {
+            assert!(
+                !matches!(
+                    event,
+                    MuxEvent::AgentStateChanged { surface: s, .. } | MuxEvent::OscNotification { surface: s, .. }
+                        if s == surface.id
+                ),
+                "a closed pane published {event:?}"
+            );
+        }
+        assert!(surface.is_dead());
+        assert!(mux.notifications_for(surface.id).is_empty(), "late output re-created the ring");
+        assert!(mux.all_notifications().is_empty(), "late output re-created a row");
+        assert!(mux.list_agents(None, None).is_empty(), "late output re-registered the agent");
     }
 
     #[test]

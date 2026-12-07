@@ -446,6 +446,31 @@ fn cli_verbs_cover_command_output_errors_and_streams() {
     // `-V` did; both now report the build-time version.
     assert_eq!(value.get("version").and_then(|v| v.as_str()), Some(mux_core::VERSION));
 
+    // Issue #213: control verbs. Plain `ping` is one liveness line; JSON
+    // pins the shape (`version` is `mux_core::VERSION`, issue #71).
+    let ping = cli(&server, &["ping"]);
+    assert_success(&ping);
+    assert!(
+        String::from_utf8_lossy(&ping.stdout).starts_with("mtyx version="),
+        "plain ping must print the liveness line: {ping:?}"
+    );
+    let ping_json = cli(&server, &["--json", "ping"]);
+    assert_success(&ping_json);
+    let ping: serde_json::Value = serde_json::from_slice(&ping_json.stdout).unwrap();
+    assert_eq!(ping.get("ok").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(
+        ping.get("protocol").and_then(|v| v.as_u64()),
+        Some(u64::from(mux_core::server::PROTOCOL_VERSION))
+    );
+    assert_eq!(ping.get("version").and_then(|v| v.as_str()), Some(mux_core::VERSION));
+
+    let title = cli(&server, &["set-window-title", "--title", "hello"]);
+    assert_success(&title);
+    assert!(title.stdout.is_empty(), "set-window-title should be quiet on success");
+    let clear_title = cli(&server, &["clear-window-title"]);
+    assert_success(&clear_title);
+    assert!(clear_title.stdout.is_empty(), "clear-window-title should be quiet on success");
+
     let workspace = cli(&server, &["new-workspace", "--name", "cli-test"]);
     assert_success(&workspace);
     let surface = String::from_utf8(workspace.stdout).unwrap().trim().parse::<u64>().unwrap();
@@ -6570,4 +6595,61 @@ fn write_bytes_stderr_audit_only_on_blocked_bypass() {
             "expected two unattested warnings on transport without peer creds; stderr:\n{stderr}"
         );
     }
+}
+
+/// Issue #213 AC3: `reload-config` from the CLI reports the daemon's
+/// config path and leaves the live session (pane + agent record) intact.
+#[test]
+fn reload_config_cli_reports_path_and_keeps_session() {
+    let server = HeadlessServer::start("reload-config-cli");
+
+    let plain = cli(&server, &["reload-config"]);
+    assert_success(&plain);
+    assert!(plain.stdout.is_empty(), "reload-config should be quiet on success");
+
+    let json_out = cli(&server, &["--json", "reload-config"]);
+    assert_success(&json_out);
+    let value: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(value.get("reloaded").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(
+        value.get("path").and_then(|v| v.as_str()).map(str::to_string),
+        Some(server.dir.join("mux.toml").display().to_string()),
+        "reload-config must report the daemon's MTYX_MUX_CONFIG"
+    );
+
+    let workspace = cli(&server, &["new-workspace", "--name", "reload-keeps"]);
+    assert_success(&workspace);
+    let surface = String::from_utf8(workspace.stdout).unwrap().trim().parse::<u64>().unwrap();
+    let report = cli(
+        &server,
+        &[
+            "report-agent",
+            "--surface",
+            &surface.to_string(),
+            "--state",
+            "blocked",
+            "--source",
+            "socket",
+        ],
+    );
+    assert_success(&report);
+
+    let again = cli(&server, &["reload-config"]);
+    assert_success(&again);
+    assert!(again.stdout.is_empty(), "reload-config should stay quiet mid-session");
+
+    let agents = cli(&server, &["--json", "list-agents"]);
+    assert_success(&agents);
+    let value: serde_json::Value = serde_json::from_slice(&agents.stdout).unwrap();
+    let listed = value["agents"]
+        .as_array()
+        .expect("agents must be an array")
+        .iter()
+        .find(|agent| agent["surface"].as_u64() == Some(surface))
+        .cloned();
+    assert!(listed.is_some(), "reload-config must not drop the agent record: {value}");
+    assert_eq!(listed.unwrap()["state"].as_str(), Some("blocked"));
+
+    let screen = cli(&server, &["read-screen", "--surface", &surface.to_string()]);
+    assert_success(&screen);
 }

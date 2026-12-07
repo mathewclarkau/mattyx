@@ -260,7 +260,9 @@ pub struct AgentReport {
     /// the name-addressed verbs (`agent-read`, `agent-send`,
     /// `wait-agent-status`). Preserved across later reports that omit
     /// it, so interim hook/socket reports don't break name addressing;
-    /// replaced when a report carries a new name.
+    /// replaced when a report carries a new name. Dropped with the whole
+    /// report when the surface closes (issue #217), which is what frees
+    /// the name for another pane.
     pub agent: Option<String>,
     /// Last message (issue #75): free-text context from the reporting
     /// agent ("compiling", "waiting on user", …). Reflects the latest
@@ -366,6 +368,14 @@ pub struct PtySurface {
     /// otherwise outlive a single-pid SIGHUP from ChildKiller.
     child_pid: Option<u32>,
     dead: AtomicBool,
+    /// Issue #217: set by [`Surface::seal`] the moment the surface's
+    /// teardown starts — every `Mux` close/reap/shutdown path seals (and
+    /// `kill` begins with it). Once set, `agent_report()` stays `None` and
+    /// the PTY reader thread stops feeding agent/notification rows for the
+    /// surface, so a closed pane's trailing output cannot resurrect rows
+    /// for a dead id (the mux purges them at close). Written under the
+    /// `agent` lock; the reader thread reads it lock-free.
+    closed: AtomicBool,
     /// Set when output arrived since the last render; cleared by the
     /// frontend when it draws.
     dirty: AtomicBool,
@@ -416,6 +426,10 @@ pub struct PtySurface {
     /// start" cheaply; only ever increases.
     state_seq: std::sync::atomic::AtomicU64,
     size: Mutex<(u16, u16)>,
+    /// Weak handle back to the owning [`Mux`], used by the reader thread
+    /// and the scroll helpers to emit [`MuxEvent`]s after the terminal
+    /// lock is released.
+    mux: Weak<Mux>,
     /// Live output subscribers (attach streams). Guarded by the terminal
     /// lock ordering: the reader thread broadcasts while holding the
     /// terminal lock, and [`Surface::attach_stream`] registers taps under
@@ -643,8 +657,10 @@ impl Surface {
             spawn_command: opts.command.clone().filter(|argv| !argv.is_empty()),
             spawn_env: opts.extra_env.clone(),
             agent: Mutex::new(None),
+            closed: AtomicBool::new(false),
             state_seq: std::sync::atomic::AtomicU64::new(0),
             size: Mutex::new((opts.cols, opts.rows)),
+            mux: mux.clone(),
             taps: Mutex::new(Vec::new()),
         }));
 
@@ -671,9 +687,12 @@ impl Surface {
                         Ok(n) => n,
                     };
                     let pty = surface.as_pty().expect("surface reader got non-pty surface");
+                    let mut scroll_changed = None;
                     {
                         let mut term = pty.term.lock().unwrap();
+                        let before = terminal_scroll_position(&term);
                         term.vt_write(&buf[..n]);
+                        let after = terminal_scroll_position(&term);
                         // Issue #88 receipt signal: every chunk the reader
                         // thread applies advances the output epoch, so a
                         // confirmed send waiting on `output_epoch` sees
@@ -696,10 +715,30 @@ impl Surface {
                         if let Some(pwd) = term.pwd() {
                             *pty.pwd.lock().unwrap() = Some(pwd);
                         }
+                        if before != after {
+                            scroll_changed = Some(after);
+                        }
+                    }
+                    if let Some((offset, at_bottom)) = scroll_changed {
+                        if let Some(mux) = mux.upgrade() {
+                            mux.emit(MuxEvent::ScrollChanged {
+                                surface: surface.id,
+                                offset,
+                                at_bottom,
+                            });
+                        }
                     }
                     {
                         let _g = pty.output_lock.lock().unwrap();
                         pty.output_cvar.notify_all();
+                    }
+                    // Issue #217: a closed surface's agent/notification rows
+                    // were purged by the mux when it left the tree (see
+                    // `Surface::seal`); the dying child's trailing output
+                    // must not re-create them for a dead id. Keep draining
+                    // to EOF so the exit is still observed.
+                    if surface.is_closed() {
+                        continue;
                     }
                     // Issue #176: feed the 7501 scanner before the
                     // notification watcher so a highest-tier 7501 report
@@ -943,6 +982,44 @@ impl Surface {
         Ok(f(&mut pty.term.lock().unwrap()))
     }
 
+    pub fn scroll_delta(&self, delta: isize) -> anyhow::Result<()> {
+        let Some(pty) = self.as_pty() else {
+            anyhow::bail!("browser surface does not have a VT terminal");
+        };
+        let changed = {
+            let mut term = pty.term.lock().unwrap();
+            let before = terminal_scroll_position(&term);
+            term.scroll_delta(delta);
+            let after = terminal_scroll_position(&term);
+            (before != after).then_some(after)
+        };
+        if let Some((offset, at_bottom)) = changed {
+            if let Some(mux) = pty.mux.upgrade() {
+                mux.emit(MuxEvent::ScrollChanged { surface: self.id, offset, at_bottom });
+            }
+        }
+        Ok(())
+    }
+
+    pub fn scroll_to_bottom(&self) -> anyhow::Result<()> {
+        let Some(pty) = self.as_pty() else {
+            anyhow::bail!("browser surface does not have a VT terminal");
+        };
+        let changed = {
+            let mut term = pty.term.lock().unwrap();
+            let before = terminal_scroll_position(&term);
+            term.scroll_to_bottom();
+            let after = terminal_scroll_position(&term);
+            (before != after).then_some(after)
+        };
+        if let Some((offset, at_bottom)) = changed {
+            if let Some(mux) = pty.mux.upgrade() {
+                mux.emit(MuxEvent::ScrollChanged { surface: self.id, offset, at_bottom });
+            }
+        }
+        Ok(())
+    }
+
     pub fn set_default_colors(&self, colors: DefaultColors) {
         if let Some(pty) = self.as_pty() {
             pty.term.lock().unwrap().set_default_colors(colors.fg, colors.bg);
@@ -1069,7 +1146,8 @@ impl Surface {
     /// agent is active. Returns the report now in effect and whether
     /// this call is the one that applied it (`false` when rejected by
     /// the authority rule, in which case the report is the unchanged
-    /// prior one), or `None` for a non-PTY surface.
+    /// prior one), or `None` for a non-PTY surface — or, since issue #217,
+    /// for a closed surface, which keeps no report.
     ///
     /// Issue #176's done-releases-authority rule: a terminal OSC 7501
     /// report (`Osc7501` source + `Done` state) stops exercising its
@@ -1081,8 +1159,9 @@ impl Surface {
     ///
     /// Name semantics (issue #75): an incoming report that omits `agent`
     /// keeps the pane's established name (names live as long as the pane
-    /// has a report); `message` — like `state` — always reflects the
-    /// latest applied report.
+    /// has a report — that is, until it closes: issue #217's `seal` drops
+    /// the report and frees the name); `message` — like `state` — always
+    /// reflects the latest applied report.
     pub fn set_agent_report(
         &self,
         state: AgentState,
@@ -1093,6 +1172,13 @@ impl Surface {
     ) -> Option<(AgentReport, bool)> {
         let pty = self.as_pty()?;
         let mut current = pty.agent.lock().unwrap();
+        // Issue #217: a closed surface keeps no report (its registration
+        // was dropped by `seal`). Checked under the same lock `seal` takes,
+        // so a report racing a close is either cleared by it or refused
+        // here — never resurrected on the closed surface.
+        if pty.closed.load(Ordering::Acquire) {
+            return None;
+        }
         let accept = current.as_ref().map_or(true, |existing| {
             source >= existing.source
                 || (existing.source == AgentStateSource::Osc7501
@@ -1129,6 +1215,36 @@ impl Surface {
         }
     }
 
+    /// Issue #217: has this surface's teardown started ([`Self::seal`])?
+    /// Distinct from [`Self::is_dead`], which only flips once the PTY
+    /// reader observes EOF. A closed surface carries no agent report and
+    /// accepts no further agent/notification rows. Browser surfaces never
+    /// carry agent state, so they report `false`.
+    pub fn is_closed(&self) -> bool {
+        self.as_pty().is_some_and(|pty| pty.closed.load(Ordering::Acquire))
+    }
+
+    /// Issue #217: seal the surface — its teardown has started. Drops the
+    /// named-agent registration (the name is reusable at once) and, from
+    /// here on, [`Self::set_agent_report`] is refused and the PTY reader
+    /// thread stops feeding agent/notification rows, so a closed pane's
+    /// trailing output cannot resurrect rows for a dead id. Idempotent,
+    /// and the first thing [`Self::kill`] does, so every teardown path
+    /// seals; `Mux` also seals explicitly where it pairs the purge with
+    /// the tree removal (see its close paths). Browser surfaces carry no
+    /// agent state, so this is a no-op for them.
+    pub(crate) fn seal(&self) {
+        let Some(pty) = self.as_pty() else {
+            return;
+        };
+        // Under the `agent` lock — the same lock `set_agent_report` checks
+        // `closed` under — so a report racing the seal is either cleared
+        // here or refused there, never resurrected on a closed surface.
+        let mut agent = pty.agent.lock().unwrap();
+        pty.closed.store(true, Ordering::Release);
+        *agent = None;
+    }
+
     /// Clear the coalesced output flag; returns whether output was pending.
     pub fn take_dirty(&self) -> bool {
         match self {
@@ -1152,7 +1268,12 @@ impl Surface {
         Ok(AttachStream { cols, rows, replay, stream: rx })
     }
 
+    /// Tear the surface down. Issue #217: the surface is sealed first
+    /// (`set_agent_report` then refuses, the PTY reader stops feeding
+    /// agent/notification rows, and the mux purges the surface's durable
+    /// rows alongside), then the child is killed.
     pub fn kill(&self) {
+        self.seal();
         match self {
             Surface::Pty(pty) => {
                 // Issue #28: kill the whole process tree rooted at the PTY
@@ -1444,5 +1565,12 @@ pub fn classify_osc_notification(title: &str, body: &str) -> crate::AgentState {
         crate::AgentState::Idle
     } else {
         crate::AgentState::Blocked
+    }
+}
+
+fn terminal_scroll_position(term: &Terminal) -> (u64, bool) {
+    match term.scrollbar() {
+        Some(scrollbar) => (scrollbar.offset, !scrollbar.scrolled_back()),
+        None => (0, true),
     }
 }

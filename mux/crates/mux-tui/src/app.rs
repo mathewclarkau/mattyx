@@ -1048,6 +1048,27 @@ impl App {
         }
     }
 
+    /// Issue #213: `reload-config` arrived over the control socket. Re-read
+    /// the local config, apply it to a local session's surface options and
+    /// keep the new copy for the next frame.
+    fn reload_config(&mut self) {
+        let config = crate::config::load();
+        self.session.apply_config(&config);
+        self.config = config;
+    }
+
+    /// Issue #213: `set-window-title`/`clear-window-title` arrived. Write
+    /// the OSC 0/2 sequence straight to our controlling stdout under the
+    /// same lock every other stdout writer uses.
+    fn write_window_title(&self, title: &str) -> anyhow::Result<()> {
+        let lock = self.stdout_lock.clone();
+        let _guard = lock.lock().unwrap();
+        let mut stdout = std::io::stdout();
+        stdout.write_all(&mux_core::server::window_title_osc(title))?;
+        stdout.flush()?;
+        Ok(())
+    }
+
     fn handle(&mut self, event: AppEvent) -> anyhow::Result<RenderAction> {
         match event {
             AppEvent::Mux(MuxEvent::Empty) => {
@@ -1108,6 +1129,14 @@ impl App {
                     finder.set_items(crate::finder::build_items(&self.tree));
                 }
                 Ok(RenderAction::Draw)
+            }
+            AppEvent::Mux(MuxEvent::ConfigReloadRequested) => {
+                self.reload_config();
+                Ok(RenderAction::Draw)
+            }
+            AppEvent::Mux(MuxEvent::WindowTitleRequested(title)) => {
+                self.write_window_title(&title)?;
+                Ok(RenderAction::None)
             }
             AppEvent::Mux(_) => Ok(RenderAction::Draw),
             AppEvent::Input(Event::Key(key)) => {
@@ -1235,14 +1264,7 @@ impl App {
         };
         let Some(surface_id) = self.selection.map(|sel| sel.surface) else { return false };
         let Some(surface) = self.session.surface(surface_id) else { return false };
-        let moved = surface
-            .with_terminal(|t| {
-                let before = t.scrollbar().map(|sb| sb.offset).unwrap_or(0);
-                t.scroll_delta(dir as isize);
-                let after = t.scrollbar().map(|sb| sb.offset).unwrap_or(0);
-                before != after
-            })
-            .unwrap_or(false);
+        let moved = surface.scroll_delta(dir as isize).unwrap_or(false);
         let edge_row = if dir < 0 { 0 } else { content.height.saturating_sub(1) };
         let offset = self.surface_scroll_offset(surface_id);
         if let Some(sel) = self.selection.as_mut() {
@@ -2011,9 +2033,7 @@ impl App {
             FinderTarget::Pane(id) => {
                 self.session.focus_pane(id);
                 if let Some(surface) = self.active_surface_handle() {
-                    surface.with_terminal(|term| {
-                        term.scroll_to_bottom();
-                    });
+                    let _ = surface.scroll_to_bottom();
                 }
             }
             FinderTarget::Surface(id) => {
@@ -2026,9 +2046,7 @@ impl App {
                                 self.session.focus_pane(pane.id);
                                 self.session.select_tab(Some(pane.id), Some(tab_index), None);
                                 if let Some(surface) = self.active_surface_handle() {
-                                    surface.with_terminal(|term| {
-                                        term.scroll_to_bottom();
-                                    });
+                                    let _ = surface.scroll_to_bottom();
                                 }
                                 return;
                             }
@@ -2297,7 +2315,7 @@ impl App {
             if surface.kind() == SurfaceKind::Browser {
                 return;
             }
-            let _ = surface.with_terminal(|t| t.scroll_delta(delta));
+            let _ = surface.scroll_delta(delta);
         }
     }
 
@@ -2312,9 +2330,7 @@ impl App {
             }
         }
         if let Some(surface) = self.active_surface_handle() {
-            surface.with_terminal(|term| {
-                term.scroll_to_bottom();
-            });
+            let _ = surface.scroll_to_bottom();
         }
     }
 
@@ -2342,9 +2358,7 @@ impl App {
     pub fn write_answer_bytes(&mut self, bytes: &[u8]) {
         let Some(surface) = self.active_surface_handle() else { return };
         let surface_id = self.active_surface();
-        surface.with_terminal(|term| {
-            term.scroll_to_bottom();
-        });
+        let _ = surface.scroll_to_bottom();
         surface.write_bytes(bytes);
         if let Some(id) = surface_id {
             self.arm_consumption_watch(id);
@@ -2381,9 +2395,9 @@ impl App {
         let Some(input) = keys::key_input_from(key) else { return };
         let Some(surface) = self.active_surface_handle() else { return };
         self.encode_buf.clear();
+        // New input snaps the viewport back to the live screen.
+        let _ = surface.scroll_to_bottom();
         let Some(encoded) = surface.with_terminal(|term| {
-            // New input snaps the viewport back to the live screen.
-            term.scroll_to_bottom();
             self.encoder.sync_from_terminal(term);
             self.encoder.encode(&input, &mut self.encode_buf)
         }) else {
@@ -3166,23 +3180,27 @@ impl App {
     /// outside it jumps first, then anchors at the clicked position.
     fn start_scrollbar_drag(&mut self, surface: SurfaceId, track: Rect, y: u16) {
         let Some(handle) = self.session.surface(surface) else { return };
-        let mut anchor_offset = None;
-        let _ = handle.with_terminal(|t| {
-            let Some(sb) = t.scrollbar() else { return };
-            let rel_y = y.saturating_sub(track.y).min(track.height.saturating_sub(1));
-            let (thumb_y, thumb_len) = thumb_geometry(&sb, track.height);
-            let on_thumb = rel_y >= thumb_y && rel_y < thumb_y + thumb_len;
-            if !on_thumb {
+        let jump_delta = handle
+            .with_terminal(|t| {
+                let sb = t.scrollbar()?;
+                let rel_y = y.saturating_sub(track.y).min(track.height.saturating_sub(1));
+                let (thumb_y, thumb_len) = thumb_geometry(&sb, track.height);
+                let on_thumb = rel_y >= thumb_y && rel_y < thumb_y + thumb_len;
+                if on_thumb {
+                    return None;
+                }
                 let denom = track.height.saturating_sub(1).max(1) as f64;
                 let frac = (rel_y as f64 / denom).clamp(0.0, 1.0);
                 let target = ((sb.total - sb.len) as f64 * frac).round() as i64;
                 let delta = target - sb.offset as i64;
-                if delta != 0 {
-                    t.scroll_delta(delta as isize);
-                }
-            }
-            anchor_offset = t.scrollbar().map(|after| after.offset);
-        });
+                (delta != 0).then_some(delta as isize)
+            })
+            .flatten();
+        if let Some(delta) = jump_delta {
+            let _ = handle.scroll_delta(delta);
+        }
+        let anchor_offset =
+            handle.with_terminal(|t| t.scrollbar().map(|scrollbar| scrollbar.offset)).flatten();
         if let Some(anchor_offset) = anchor_offset {
             self.drag = Some(Drag::Scrollbar { surface, track, anchor_y: y, anchor_offset });
         }
@@ -3198,20 +3216,23 @@ impl App {
         y: u16,
     ) {
         let Some(handle) = self.session.surface(surface) else { return };
-        handle.with_terminal(|t| {
-            let Some(sb) = t.scrollbar() else { return };
-            let (_, thumb_len) = thumb_geometry(&sb, track.height);
-            let range = sb.total.saturating_sub(sb.len);
-            let travel = track.height.saturating_sub(thumb_len).max(1) as i128;
-            let dy = y as i128 - anchor_y as i128;
-            let delta = dy * range as i128 / travel;
-            let target = (anchor_offset as i128 + delta).clamp(0, range as i128) as i64;
-            let current = sb.offset as i64;
-            let scroll_delta = target - current;
-            if scroll_delta != 0 {
-                t.scroll_delta(scroll_delta as isize);
-            }
-        });
+        let delta = handle
+            .with_terminal(|t| {
+                let sb = t.scrollbar()?;
+                let (_, thumb_len) = thumb_geometry(&sb, track.height);
+                let range = sb.total.saturating_sub(sb.len);
+                let travel = track.height.saturating_sub(thumb_len).max(1) as i128;
+                let dy = y as i128 - anchor_y as i128;
+                let delta = dy * range as i128 / travel;
+                let target = (anchor_offset as i128 + delta).clamp(0, range as i128) as i64;
+                let current = sb.offset as i64;
+                let scroll_delta = target - current;
+                (scroll_delta != 0).then_some(scroll_delta as isize)
+            })
+            .flatten();
+        if let Some(delta) = delta {
+            let _ = handle.scroll_delta(delta);
+        }
     }
 
     fn resize_focused_split(&mut self, delta: f32) {
@@ -3387,15 +3408,9 @@ impl App {
             return Ok(RenderAction::None);
         }
         let Some(action) = surface.with_terminal(|term| {
-            if term.active_screen() == Screen::Alternate {
-                if term.mouse_tracking() {
-                    term.encode_mouse_wheel(down, x as u16, y as u16)
-                } else {
-                    term.scroll_to_bottom();
-                    None
-                }
+            if term.active_screen() == Screen::Alternate && term.mouse_tracking() {
+                term.encode_mouse_wheel(down, x as u16, y as u16)
             } else {
-                term.scroll_delta(if down { 3 } else { -3 });
                 None
             }
         }) else {
@@ -3406,15 +3421,18 @@ impl App {
                 surface.write_bytes(&mouse_bytes);
             }
             None => {
-                if surface
+                let alternate_no_mouse = surface
                     .with_terminal(|t| {
                         t.active_screen() == Screen::Alternate && !t.mouse_tracking()
                     })
-                    .unwrap_or(false)
-                {
+                    .unwrap_or(false);
+                if alternate_no_mouse {
+                    let _ = surface.scroll_to_bottom();
                     let seq: &[u8] =
                         if down { b"\x1b[B\x1b[B\x1b[B" } else { b"\x1b[A\x1b[A\x1b[A" };
                     surface.write_bytes(seq);
+                } else {
+                    let _ = surface.scroll_delta(if down { 3 } else { -3 });
                 }
             }
         }
