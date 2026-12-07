@@ -1545,7 +1545,7 @@ fn split_env_entry(entry: &str) -> Result<(&str, &str), EnvEntryError> {
 /// line text — it may be a secret.
 fn read_env_file(path: &str) -> Result<Vec<(String, String)>, UsageError> {
     let text = std::fs::read_to_string(path)
-        .map_err(|err| UsageError(format!("failed to read --env-file {path:?}: {err}")))?;
+        .map_err(|err| UsageError(format!("failed to read --env-file {path}: {err}")))?;
     let mut entries = Vec::new();
     for (index, line) in text.lines().enumerate() {
         let trimmed = line.trim_start();
@@ -1553,7 +1553,7 @@ fn read_env_file(path: &str) -> Result<Vec<(String, String)>, UsageError> {
             continue;
         }
         let (key, val) = split_env_entry(line).map_err(|_| {
-            UsageError(format!("--env-file {path:?} line {} is not K=V", index + 1))
+            UsageError(format!("--env-file {path} line {} is not K=V", index + 1))
         })?;
         entries.push((key.to_string(), val.to_string()));
     }
