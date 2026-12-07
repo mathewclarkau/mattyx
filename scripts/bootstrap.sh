@@ -4,8 +4,9 @@
 # OS table: Linux and macOS fetch a .tar.xz (bsdtar/GNU tar both handle
 # xz natively); Windows fetches a .zip and extracts with unzip when
 # available, else PowerShell Expand-Archive (paths converted via
-# cygpath under Git Bash). The Linux path is byte-identical to the
-# pre-cross-OS version of this script.
+# cygpath under Git Bash). The download retries each source with
+# exponential backoff and falls back to a mirror (#210); both OS paths
+# share that one download loop.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -37,11 +38,62 @@ else
   ZIG_BIN="$ZIG_DIR/zig"
 fi
 
+# Download sources, tried in order (#210). ziglang.org's CDN flakes /
+# rate-limits GitHub runners, so every source gets its own retry loop
+# with exponential backoff before the next one is tried. The machengine
+# mirror serves the same tarball names under the same <version>/ layout.
+ZIG_SOURCES=(
+  "https://ziglang.org/download/${ZIG_VERSION}/${ZIG_TARBALL}"
+  "https://pkg.machengine.org/zig/${ZIG_VERSION}/${ZIG_TARBALL}"
+)
+ZIG_FETCH_ATTEMPTS=5 # per source: 1 initial try + 4 retries
+ZIG_FETCH_BACKOFF=2  # seconds before the first retry; doubles each time (2, 4, 8, 16)
+
+# fetch_zig <url> <dest>: curl one source with retries. Returns 0 on
+# success, or curl's exit status from the last attempt once the retries
+# are exhausted (partial downloads are removed before every retry).
+fetch_zig() {
+  local url="$1" dest="$2" attempt=1 rc=0 delay=0
+  while :; do
+    echo "    zig: downloading $url (attempt $attempt/$ZIG_FETCH_ATTEMPTS)"
+    rc=0
+    curl -fsSL --connect-timeout 20 --max-time 300 -o "$dest" "$url" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+      return 0
+    fi
+    rm -f "$dest"
+    if [ "$attempt" -ge "$ZIG_FETCH_ATTEMPTS" ]; then
+      echo "warning: zig download failed after $attempt attempts (curl exit $rc): $url" >&2
+      return "$rc"
+    fi
+    delay=$((ZIG_FETCH_BACKOFF << (attempt - 1)))
+    echo "warning: zig download attempt $attempt/$ZIG_FETCH_ATTEMPTS failed (curl exit $rc); retrying in ${delay}s" >&2
+    sleep "$delay"
+    attempt=$((attempt + 1))
+  done
+}
+
 if [ ! -x "$ZIG_BIN" ]; then
   echo "==> fetching zig $ZIG_VERSION ($ZIG_ARCH) into $ZIG_DIR"
   mkdir -p "$TOOLS_DIR"
-  curl -fsSL -o "$TOOLS_DIR/$ZIG_TARBALL" \
-    "https://ziglang.org/download/${ZIG_VERSION}/${ZIG_TARBALL}"
+  ZIG_SOURCE_USED=""
+  for url in "${ZIG_SOURCES[@]}"; do
+    if fetch_zig "$url" "$TOOLS_DIR/$ZIG_TARBALL"; then
+      ZIG_SOURCE_USED="$url"
+      break
+    fi
+  done
+  if [ -z "$ZIG_SOURCE_USED" ]; then
+    rm -f "$TOOLS_DIR/$ZIG_TARBALL"
+    {
+      echo "error: failed to download $ZIG_TARBALL from any source ($ZIG_FETCH_ATTEMPTS attempts each). URLs attempted:"
+      for url in "${ZIG_SOURCES[@]}"; do
+        echo "  $url"
+      done
+    } >&2
+    exit 1
+  fi
+  echo "==> zig: downloaded $ZIG_TARBALL from $ZIG_SOURCE_USED"
   case "$ZIG_OS" in
     windows)
       # No tar/xz story for zig's .zip: unzip when present (Git Bash
