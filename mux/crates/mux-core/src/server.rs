@@ -2652,7 +2652,16 @@ fn handle_command(
             };
             let surface = get_surface(mux, surface_id)?;
             require_pty(&surface)?;
-            let live = surface.child_pid().map_or(false, |pid| crate::process::is_alive(pid));
+            // Liveness by transport: a real-PTY child has a pid, so the
+            // zombie-aware probe is authoritative. A PipeTransport child
+            // (test harness, no OS pid) is live unless the reader thread
+            // observed exit/EOF (`Surface::is_dead`). Without the None arm
+            // a pipe-backed pane would always read "dead" and respawn would
+            // never refuse it (found by the merged-state gate, PR #228).
+            let live = match surface.child_pid() {
+                Some(pid) => crate::process::is_alive(pid),
+                None => !surface.is_dead(),
+            };
             if live && !force.unwrap_or(false) {
                 return Err(ServerError::new(
                     "pane_alive",
