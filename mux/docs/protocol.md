@@ -341,6 +341,8 @@ Durable notifications (`notification` events, issue #92) are recorded server-sid
 
 Both `surface` and `notification_id` are optional — omitting them acks everything outstanding for that client. The reply echoes the client, lists the records actually acked (`acked`, possibly empty, so "acked N" is distinguishable from "nothing to ack" without a second round-trip), and reports the remaining `unread` count. A second `subscribe` with the same `client` after `notify-ack` replays nothing.
 
+Records and read marks belong to a surface, and a surface's are dropped when it closes — through `close-surface`, `close-pane`, `close-screen`, `close-workspace`, its child exiting, or the session shutting down (issue #217). A `subscribe` after the close replays nothing for that surface and `notify-ack` never lists its rows. The same holds for its `agent-register` name: the registration goes with the surface, so the name can be registered on a new pane at once instead of being refused `agent_name_taken`.
+
 ## Attach Surface
 
 `attach-surface` streams a PTY surface. Browser surfaces return `browser panes are not supported over attach yet`.
