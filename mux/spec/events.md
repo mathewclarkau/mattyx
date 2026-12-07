@@ -6,7 +6,7 @@ Implemented event lines can appear on two stream types:
 
 | Stream           | How to start             | Event names                                                                                                      |
 | ---------------- | ------------------------ | ---------------------------------------------------------------------------------------------------------------- |
-| Subscribe stream | `subscribe` command      | `tree-changed`, `surface-output`, `surface-resized`, `surface-exited`, `title-changed`, `bell`, `flash`, `empty` |
+| Subscribe stream | `subscribe` command      | `tree-changed`, `surface-output`, `surface-resized`, `surface-exited`, `title-changed`, `bell`, `flash`, `scroll-changed`, `config-reload-requested`, `window-title-requested`, `empty` |
 | Attach stream v5 | `attach-surface` command | `vt-state`, `output`, `detached`                                                                                 |
 | Attach stream v6 | `attach-surface` command | `vt-state`, `resized`, `output`, `detached`                                                                      |
 
@@ -185,6 +185,74 @@ Example:
 
 ```json
 { "event": "flash", "workspace": 4, "surface": 9 }
+```
+
+### scroll-changed
+
+| Field  | Value                             |
+| ------ | --------------------------------- |
+| event  | `scroll-changed`                  |
+| status | implemented                       |
+| since  | protocol 8 (issue #213, additive) |
+
+Payload:
+
+```text
+object{event:"scroll-changed",surface:Id,offset:uint64,at_bottom:boolean}
+```
+
+Meaning: A PTY surface viewport moved within its scrollback. Emitted after a settled viewport mutation from user scrolling, `scroll-surface`, input snapping the viewport to the live bottom, or PTY output that changes the viewport position. `offset` is the same row offset used by the scrollbar geometry; `at_bottom` is true when the viewport is pinned to the live bottom.
+
+Delivered on `subscribe` streams only: mtyx has no per-surface attach event forwarder.
+
+Example:
+
+```json
+{"event":"scroll-changed","surface":1,"offset":12,"at_bottom":false}
+```
+
+### config-reload-requested
+
+| Field  | Value                             |
+| ------ | --------------------------------- |
+| event  | `config-reload-requested`         |
+| status | implemented                       |
+| since  | protocol 8 (issue #213, additive) |
+
+Payload:
+
+```text
+object{event:"config-reload-requested"}
+```
+
+Meaning: Emitted by `reload-config` so attached TUI frontends can re-read local mux config and redraw.
+
+Example:
+
+```json
+{"event":"config-reload-requested"}
+```
+
+### window-title-requested
+
+| Field  | Value                             |
+| ------ | --------------------------------- |
+| event  | `window-title-requested`          |
+| status | implemented                       |
+| since  | protocol 8 (issue #213, additive) |
+
+Payload:
+
+```text
+object{event:"window-title-requested",title:string}
+```
+
+Meaning: Emitted by `set-window-title` and `clear-window-title` so attached TUI frontends can write OSC 0/2 to their controlling stdout. An empty `title` clears the title.
+
+Example:
+
+```json
+{"event":"window-title-requested","title":"hello"}
 ```
 
 ### empty

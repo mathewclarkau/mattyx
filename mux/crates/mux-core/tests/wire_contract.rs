@@ -154,6 +154,66 @@ fn identify_envelope_and_data_shape() {
         capabilities["osc7501"].is_boolean(),
         "capabilities.osc7501 must be a bool: {capabilities}"
     );
+    // Issue #213: additive control-verb capabilities. `PROTOCOL_VERSION`
+    // stays 8; peers discover the verbs here.
+    for key in ["reload-config", "window-title", "scroll-changed"] {
+        assert!(
+            capabilities[key].is_boolean(),
+            "capabilities.{key} must be a bool (issue #213): {capabilities}"
+        );
+    }
+}
+
+/// Issue #213: open a dedicated `subscribe` stream. The `{}` reply may be
+/// preceded by replayed/live event lines on the same connection, so skip
+/// every line carrying `event` until the reply whose `id` matches.
+fn subscribe_events(socket: &Path, id: u64) -> BufReader<Box<dyn transport::Stream>> {
+    let stream = connect(socket);
+    let mut writer = stream.try_clone_box().unwrap();
+    let mut reader = BufReader::new(stream);
+    let _ = reader.get_ref().set_read_timeout(Some(Duration::from_secs(10)));
+    writeln!(
+        writer,
+        "{}",
+        serde_json::to_string(&json!({"id": id, "cmd": "subscribe"})).unwrap()
+    )
+    .unwrap();
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).expect("subscribe reply must arrive");
+        assert!(n > 0, "subscribe stream closed before its reply");
+        let value: Value = serde_json::from_str(&line).unwrap();
+        if value.get("event").is_none() {
+            assert_envelope(&value, id);
+            return reader;
+        }
+    }
+}
+
+/// Read event lines until `pred` matches, returning the matched event.
+fn read_event_until(
+    reader: &mut BufReader<Box<dyn transport::Stream>>,
+    mut pred: impl FnMut(&Value) -> bool,
+) -> Value {
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).expect("event line must arrive");
+        assert!(n > 0, "event stream closed before the expected event");
+        let value: Value = serde_json::from_str(&line).unwrap();
+        if value.get("event").is_some() && pred(&value) {
+            return value;
+        }
+    }
+}
+
+/// Assert a JSON object's exact key set (order-insensitive).
+fn assert_key_set(value: &Value, expected: &[&str]) {
+    let object = value.as_object().unwrap_or_else(|| panic!("expected an object: {value}"));
+    let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    let mut expected = expected.to_vec();
+    expected.sort_unstable();
+    assert_eq!(keys, expected, "unexpected key set: {value}");
 }
 
 /// Issue #176: the OSC 7501 tier is a real wire value. A pane emitting the
@@ -612,5 +672,218 @@ fn protocol_compat_matrix_in_docs_matches_protocol_version() {
             doc.contains(required_token),
             "protocol compat matrix in mux/docs/protocol.md is missing {required_token:?}"
         );
+    }
+}
+
+/// Issue #213: `ping` is a cheap liveness probe — reply keys exactly
+/// `{ok, version, protocol}`, with `version` a string (not pinned: it is
+/// `mux_core::VERSION`, issue #71) and `protocol` the wire version.
+#[test]
+fn ping_envelope_and_data_shape() {
+    let server = mux_with_workspace("wire-ping");
+    let resp = rpc(&server.sock, json!({"id": 50, "cmd": "ping"}));
+    assert_envelope(&resp, 50);
+
+    let data = &resp["data"];
+    assert_key_set(data, &["ok", "version", "protocol"]);
+    assert_eq!(data["ok"], json!(true), "ping ok must be true: {data}");
+    assert!(data["version"].is_string(), "ping version must be a string: {data}");
+    assert_eq!(
+        data["protocol"].as_u64(),
+        Some(u64::from(mux_core::server::PROTOCOL_VERSION)),
+        "ping protocol must be the wire version: {data}"
+    );
+}
+
+/// Issue #213: `reload-config` replies `{reloaded, path}` (path is a
+/// string or null) and never touches panes or agents.
+#[test]
+fn reload_config_envelope_and_data_shape() {
+    let server = mux_with_workspace("wire-reload-config");
+    let resp = rpc(&server.sock, json!({"id": 51, "cmd": "reload-config"}));
+    assert_envelope(&resp, 51);
+
+    let data = &resp["data"];
+    assert_key_set(data, &["reloaded", "path"]);
+    assert_eq!(data["reloaded"], json!(true), "reload-config reloaded must be true: {data}");
+    assert!(data["path"].is_string() || data["path"].is_null(), "path must be string|null: {data}");
+}
+
+/// Issue #213: both title verbs reply `{}` and emit a
+/// `window-title-requested` event carrying the title verbatim
+/// (`clear-window-title` sends the empty string).
+#[test]
+fn window_title_commands_return_empty_and_emit_requests() {
+    let server = mux_with_workspace("wire-window-title");
+    let mut events = subscribe_events(&server.sock, 52);
+
+    let set = rpc(
+        &server.sock,
+        json!({"id": 53, "cmd": "set-window-title", "title": "hello"}),
+    );
+    assert_envelope(&set, 53);
+    assert_eq!(set["data"], json!({}), "set-window-title data must be empty: {set}");
+    let event = read_event_until(&mut events, |value| {
+        value["event"].as_str() == Some("window-title-requested")
+    });
+    assert_key_set(&event, &["event", "title"]);
+    assert_eq!(event["title"], json!("hello"), "title must round-trip: {event}");
+
+    let clear = rpc(&server.sock, json!({"id": 54, "cmd": "clear-window-title"}));
+    assert_envelope(&clear, 54);
+    assert_eq!(clear["data"], json!({}), "clear-window-title data must be empty: {clear}");
+    let cleared = read_event_until(&mut events, |value| {
+        value["event"].as_str() == Some("window-title-requested")
+    });
+    assert_key_set(&cleared, &["event", "title"]);
+    assert_eq!(cleared["title"], json!(""), "clear must emit an empty title: {cleared}");
+}
+
+/// Issue #213 AC3: `reload-config` is safe mid-session. The subscribe
+/// stream sees `config-reload-requested` (exactly `{event}`), while the
+/// seeded pane, its registered agent, and the live PTY all survive.
+#[test]
+fn reload_config_emits_reload_and_keeps_panes_and_agents_mid_session() {
+    let server = mux_with_workspace("wire-reload-mid-session");
+    let surface = server.surface;
+    let register = rpc(
+        &server.sock,
+        json!({"id": 60, "cmd": "agent-register", "surface": surface, "agent": "reload-proof"}),
+    );
+    assert_envelope(&register, 60);
+    let state_seq = register["data"]["state_seq"].as_u64().expect("state_seq must be a number");
+
+    let mut events = subscribe_events(&server.sock, 61);
+    let resp = rpc(&server.sock, json!({"id": 62, "cmd": "reload-config"}));
+    assert_envelope(&resp, 62);
+
+    let event = read_event_until(&mut events, |value| {
+        value["event"].as_str() == Some("config-reload-requested")
+    });
+    assert_key_set(&event, &["event"]);
+
+    // The tree still lists the SAME seeded surface.
+    let tree = rpc(&server.sock, json!({"id": 63, "cmd": "list-workspaces"}));
+    assert_envelope(&tree, 63);
+    let surfaces = tree["data"]["workspaces"][0]["screens"][0]["panes"][0]["tabs"]
+        .as_array()
+        .expect("workspace tabs must be an array")
+        .iter()
+        .filter_map(|tab| tab["surface"].as_u64())
+        .collect::<Vec<_>>();
+    assert!(
+        surfaces.contains(&surface),
+        "reload-config must not drop the seeded surface {surface}: {tree}"
+    );
+
+    // The registered agent record is untouched (same name, same seq).
+    let agents = rpc(&server.sock, json!({"id": 64, "cmd": "list-agents"}));
+    assert_envelope(&agents, 64);
+    let record = agents["data"]["agents"]
+        .as_array()
+        .expect("data.agents must be an array")
+        .iter()
+        .find(|agent| agent["surface"].as_u64() == Some(surface))
+        .unwrap_or_else(|| panic!("agent record dropped by reload-config: {agents}"));
+    assert_eq!(record["agent"], json!("reload-proof"), "agent name changed: {record}");
+    assert_eq!(
+        record["state_seq"].as_u64(),
+        Some(state_seq),
+        "reload-config must not reset agent state: {record}"
+    );
+
+    // The PTY is still live: /bin/cat echoes what we send.
+    let marker = format!("after-reload-{}", std::process::id());
+    let send =
+        rpc(&server.sock, json!({"id": 65, "cmd": "send", "surface": surface, "text": marker}));
+    assert_envelope(&send, 65);
+    let seen = wait_for(
+        || {
+            let screen =
+                rpc(&server.sock, json!({"id": 66, "cmd": "read-screen", "surface": surface}));
+            let text = screen["data"]["text"].as_str().unwrap_or("");
+            text.contains(&marker).then(|| text.to_string())
+        },
+        Duration::from_secs(10),
+    );
+    assert!(seen.is_some(), "the PTY must still be live after reload-config");
+}
+
+/// Issue #213: scrolling a surface emits one `scroll-changed` on the
+/// subscribe stream (keys exactly `{event,surface,offset,at_bottom}`); a
+/// no-op scroll emits nothing.
+#[test]
+fn scroll_surface_emits_scroll_changed_on_subscribe_stream() {
+    let server = mux_with_command(
+        "wire-scroll-changed",
+        vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "i=0; while [ $i -lt 120 ]; do echo line$i; i=$((i+1)); done; exec cat".to_string(),
+        ],
+    );
+    let surface = server.surface;
+    let ready = wait_for(
+        || {
+            let screen =
+                rpc(&server.sock, json!({"id": 70, "cmd": "read-screen", "surface": surface}));
+            let text = screen["data"]["text"].as_str().unwrap_or("");
+            text.contains("line119").then(|| text.to_string())
+        },
+        Duration::from_secs(10),
+    );
+    assert!(ready.is_some(), "the 120-line fixture must fill the scrollback first");
+    // Let the reader thread drain the remaining output chunks before we
+    // subscribe, so only the scroll-surface below can move the viewport.
+    std::thread::sleep(Duration::from_millis(200));
+
+    let mut events = subscribe_events(&server.sock, 71);
+    let resp = rpc(
+        &server.sock,
+        json!({"id": 72, "cmd": "scroll-surface", "surface": surface, "delta": -5}),
+    );
+    assert_envelope(&resp, 72);
+
+    let event = read_event_until(&mut events, |value| {
+        value["event"].as_str() == Some("scroll-changed")
+            && value["surface"].as_u64() == Some(surface)
+            && value["at_bottom"].as_bool() == Some(false)
+    });
+    assert_key_set(&event, &["event", "surface", "offset", "at_bottom"]);
+    assert!(
+        event["offset"].as_u64().unwrap_or(0) > 0,
+        "a scrolled-back viewport has a positive offset: {event}"
+    );
+    assert_eq!(event["at_bottom"], json!(false), "must be off the live bottom: {event}");
+
+    // delta 0 moves nothing -> no further scroll-changed within 300 ms.
+    let noop = rpc(
+        &server.sock,
+        json!({"id": 73, "cmd": "scroll-surface", "surface": surface, "delta": 0}),
+    );
+    assert_envelope(&noop, 73);
+    events.get_ref().set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+    loop {
+        let mut line = String::new();
+        match events.read_line(&mut line) {
+            Ok(0) => panic!("subscribe stream closed while waiting for silence"),
+            Ok(_) => {
+                let value: Value = serde_json::from_str(&line).unwrap();
+                if value.get("event").is_some() {
+                    assert_ne!(
+                        value["event"].as_str(),
+                        Some("scroll-changed"),
+                        "a delta-0 scroll must not emit scroll-changed: {value}"
+                    );
+                }
+            }
+            Err(err) => {
+                assert!(
+                    matches!(err.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut),
+                    "unexpected read error while waiting for silence: {err}"
+                );
+                break;
+            }
+        }
     }
 }
