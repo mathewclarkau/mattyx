@@ -461,13 +461,15 @@ mod tests {
         let _ = child.try_wait();
 
         // Nothing in the original tree (or reparented to us) should remain.
-        for pid in watched {
-            assert!(!is_alive(pid), "pid {pid} should be dead after kill_process_tree");
+        for pid in &watched {
+            assert!(!is_alive(*pid), "pid {pid} should be dead after kill_process_tree");
         }
 
-        // Also assert no leftover "sleep 999" from this test.
-        // (Best-effort: only fail if we can still see a descendant we tracked.)
-        reap_zombies();
+        // Reap whatever is left of THIS test's tree. Scoped on purpose:
+        // `reap_zombies()` is a `waitpid(-1)` sweep, and in the shared lib
+        // test binary it steals the exit status of a `git` child a
+        // concurrently running worktree test is waiting on (ECHILD there).
+        reap_pids(&watched);
     }
 
     #[test]
@@ -489,7 +491,8 @@ mod tests {
         assert!(found, "expected {pid} in direct_children of self");
         let _ = child.kill();
         let _ = child.wait();
-        reap_zombies();
+        // Scoped for the same reason as above: never `waitpid(-1)` here.
+        reap_pids(&[pid]);
     }
 
 }
