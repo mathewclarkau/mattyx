@@ -6519,3 +6519,55 @@ fn wait_ready_timeout_json_ready_false_exits_nonzero() {
     assert_eq!(value["ready"].as_bool(), Some(false), "payload: {value}");
     assert_eq!(value["child"], serde_json::Value::Null, "payload: {value}");
 }
+
+#[test]
+fn write_bytes_stderr_audit_only_on_blocked_bypass() {
+    let mut server = HeadlessServer::start("write-bytes-audit");
+    let workspace = cli(&server, &["new-workspace", "--name", "audit"]);
+    assert_success(&workspace);
+    let surface = String::from_utf8(workspace.stdout).unwrap().trim().to_string();
+
+    // Unblocked surface: neither `answer` nor raw `write-bytes` is bypassing
+    // the #93 gate, so neither should emit an audit/warning line on stderr.
+    assert_success(&cli(&server, &["answer", "--surface", &surface, "enter"]));
+    assert_success(&cli(&server, &["write-bytes", "--surface", &surface, "--bytes", "Cg=="]));
+
+    // Mark the surface blocked so subsequent writes actually bypass #93.
+    assert_success(&cli(
+        &server,
+        &["report-agent", "--surface", &surface, "--state", "blocked", "--source", "hook"],
+    ));
+
+    // `mtyx answer` sends origin="operator-hatch" -> attested audit line.
+    assert_success(&cli(&server, &["answer", "--surface", &surface, "enter"]));
+
+    // Raw `mtyx write-bytes` omits origin -> unattested warning line.
+    assert_success(&cli(&server, &["write-bytes", "--surface", &surface, "--bytes", "Cg=="]));
+
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+    let mut stderr = String::new();
+    if let Some(mut pipe) = server.child.stderr.take() {
+        std::io::Read::read_to_string(&mut pipe, &mut stderr).unwrap();
+    }
+
+    let unattested_count =
+        stderr.matches("mtyx: warning: write-bytes bypass-origin-unattested").count();
+    let attested_count = stderr.matches("mtyx: write-bytes bypass invoked by peer uid=").count();
+
+    if mux_core::platform::transport_supports_peer_creds() {
+        assert_eq!(
+            attested_count, 1,
+            "expected exactly one attested bypass line (blocked `answer`); stderr:\n{stderr}"
+        );
+        assert_eq!(
+            unattested_count, 1,
+            "expected exactly one unattested warning (blocked raw `write-bytes`); stderr:\n{stderr}"
+        );
+    } else {
+        assert_eq!(
+            unattested_count, 2,
+            "expected two unattested warnings on transport without peer creds; stderr:\n{stderr}"
+        );
+    }
+}
