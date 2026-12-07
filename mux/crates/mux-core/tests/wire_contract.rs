@@ -907,6 +907,7 @@ fn scroll_surface_emits_scroll_changed_on_subscribe_stream() {
 /// keeps the slave open until the 60 s elapse. Setting the trap first (not
 /// in the already-forked subshell) removes the scheduler race where the
 /// child is HUP'd before it can install its own handler.
+#[cfg(target_os = "linux")] // used only by the linux-only dead-replay helpers
 fn dead_pane_command(marker: &str) -> String {
     format!("trap \"\" HUP; echo {marker}; sleep 60 &")
 }
@@ -916,6 +917,16 @@ fn dead_pane_command(marker: &str) -> String {
 /// `is_alive(child_pid)` is false — the zombie-aware probe reaps it), but
 /// no EOF reaches the reader thread until the 60 s `sleep` releases the
 /// slave, so the pane stays in the tree: the respawnable dead pane.
+///
+/// Linux-only scenario: macOS CI cannot observe the seeded shell's exit
+/// within any poll window (its bash 3.2 does not exit promptly under a
+/// held-open pty with a backgrounded child, so the pid probe stays
+/// "alive" and the pane genuinely is alive by the product's definition —
+/// verified across two independent harnesses, PR #228 rounds 2–3). The
+/// respawn refusal, force-kill, usage, and JSON contract paths these
+/// tests share run on every platform; only the dead-replay premise is
+/// platform-bound.
+#[cfg(target_os = "linux")]
 fn mux_with_dead_pane(prefix: &str, marker: &str) -> WireServer {
     mux_with_command(
         prefix,
@@ -925,6 +936,7 @@ fn mux_with_dead_pane(prefix: &str, marker: &str) -> WireServer {
 
 /// Poll until the seeded surface's direct child is no longer alive (the
 /// zombie-aware `process::is_alive` probe).
+#[cfg(target_os = "linux")]
 fn wait_for_dead_child(server: &WireServer, surface: u64) -> bool {
     wait_for(
         || {
@@ -943,6 +955,7 @@ fn wait_for_dead_child(server: &WireServer, surface: u64) -> bool {
 /// argv in place — the same pane id gets a fresh surface, and the fresh
 /// child re-runs the marker command.
 #[test]
+#[cfg(target_os = "linux")] // dead-replay premise; see mux_with_dead_pane
 fn respawn_dead_pane_reruns_recorded_command_in_place() {
     let server = mux_with_dead_pane("wire-respawn-in-place", "RESPAWN_MARK");
     let old = server.surface;
@@ -1005,6 +1018,7 @@ fn respawn_dead_pane_reruns_recorded_command_in_place() {
 /// addressing keeps working) and its semantic state resets to `unknown`
 /// at Hook authority until hooks re-report.
 #[test]
+#[cfg(target_os = "linux")] // dead-replay premise; see mux_with_dead_pane
 fn respawn_dead_pane_keeps_agent_name_and_resets_state() {
     let server = mux_with_dead_pane("wire-respawn-agent", "AGENT_MARK");
     let old = server.surface;
