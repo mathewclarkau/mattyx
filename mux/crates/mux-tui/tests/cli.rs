@@ -6720,6 +6720,16 @@ fn respawn_cli_covers_refusal_force_replay_and_usage() {
 
     // Dead-pane replay: a tab whose child exits while a backgrounded
     // `sleep` holds the pty open stays in the tree, respawnable.
+    //
+    // Linux-only: on macOS the harness shell's exit under a held-open pty
+    // is not observable within the poll window (bash 3.2 session/pty
+    // semantics; see the PR #228 history), and the daemon CORRECTLY
+    // refuses a pane whose child is still alive — so this scenario runs
+    // only where the shell-exit semantics are proven. Refusal, force,
+    // usage, and JSON contract paths above are platform-independent.
+    if !cfg!(target_os = "linux") {
+        return;
+    }
     let tab = cli(
         &server,
         &[
