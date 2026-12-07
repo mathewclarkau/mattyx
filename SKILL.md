@@ -103,7 +103,36 @@ mtyx --session "$SESSION" agent read coder --source recent-unwrapped --lines 80
 
 ---
 
-## Scenario 3: Event-driven orchestration with `subscribe` and `report-agent`
+## Scenario 3: Per-spawn environment injection (`--env` / `--env-file`)
+
+`mtyx run` and `mtyx agent start` can pass extra environment variables to the child they spawn. The variables reach **only that child**: other panes, other workspaces, and the daemon itself never receive them, and the values are **never echoed** in `--json` output, events, or error text.
+
+Flags must come **before** the `--` that starts the child argv:
+
+```bash
+# One-shot run in a new workspace with an inline API key
+mtyx --session "$SESSION" run --new-workspace --env API_KEY=sk-demo-123,SERVICE=payments -- sh -c 'printenv API_KEY'
+
+# A file supplies the baseline; an inline --env wins for the same key
+mtyx --session "$SESSION" run --pane "$PANE" --env-file ./.env.demo --env API_KEY=sk-flag-wins -- sh -c 'printenv API_KEY'
+
+# Same flags on agent start (values containing '=' are fine)
+mtyx --session "$SESSION" agent start demo-agent --env-file ./.env.demo -- sh -c 'printenv BAZ'
+```
+
+**`--env` format:** `K=V,K2=V2` — comma-separated pairs, split on the first `=` so a value may contain one (`--env BAZ=q=w` sets `BAZ=q=w`). Repeated keys: the later pair wins.
+
+**`--env-file` format:** one `KEY=VALUE` per line; blank lines and `#` comment lines are skipped; values may contain `=` and may be empty (`KEY=`); no quote stripping or `$VAR` expansion, and nothing is trimmed; a repeated key keeps the later line.
+
+**Precedence:** `--env-file` first, then `--env` over it — so an inline `--env` beats the file, mirroring `docker run`.
+
+**Where the file is read:** client-side, by the `mtyx` process you invoke — not by the daemon. With `--machine <label>` the path must exist on the machine running `mtyx`, not the remote host.
+
+**Privacy:** a malformed file line is reported by path and line number only, never by its text — so a file like `API_KEY sk-live-...` never leaks the secret into stderr or `--json` errors.
+
+---
+
+## Scenario 4: Event-driven orchestration with `subscribe` and `report-agent`
 
 Instead of polling in a sleep loop, stream live JSON-Lines events from the session socket with `mtyx subscribe`:
 
@@ -134,7 +163,7 @@ mtyx report-agent --state done    --agent my-worker --message "all tests green"
 
 ---
 
-## Scenario 4: Zero-config ambient detection (`detect-agents`) & hook installation
+## Scenario 5: Zero-config ambient detection (`detect-agents`) & hook installation
 
 ### Ambient detection (no hooks required)
 When inspecting panes started manually by a user, discover what agent is running in each surface via process-tree + screen-pattern heuristics:
@@ -164,7 +193,7 @@ mtyx agents install --all --global
 
 ---
 
-## Scenario 5: Worktree isolation per pane (`pane worktree`)
+## Scenario 6: Worktree isolation per pane (`pane worktree`)
 
 When running parallel agents that edit files concurrently, isolate each pane in its own git worktree so agents never clobber each other's working tree:
 
@@ -181,7 +210,7 @@ mtyx --session "$SESSION" pane worktree remove --pane 2 --branch fix/racer-1
 
 ---
 
-## Scenario 6: Session hygiene (`list-sessions`, `kill-stale` / `gc`) and `update`
+## Scenario 7: Session hygiene (`list-sessions`, `kill-stale` / `gc`) and `update`
 
 Always leave the host with **zero leaked daemons or stale sockets**:
 
@@ -208,6 +237,8 @@ mtyx update --check
 | Start headless session | `mtyx --headless --session <name> &` |
 | Wait for shell prompt ready | `mtyx wait-ready --surface <id> --timeout 5000` |
 | Spawn + register named agent | `mtyx agent start <name> --cwd <dir> -- <argv...>` |
+| Spawn agent with injected env | `mtyx agent start <name> [--env K=V,...] [--env-file <path>] -- <argv...>` |
+| Run with injected env | `mtyx run [--pane N] [--new-workspace] [--cwd P] [--env K=V,...] [--env-file <path>] -- <argv...>` |
 | Send prompt + Enter (blocked-gated) | `mtyx agent prompt <name> "<prompt>"` |
 | Wait on state transition | `mtyx agent wait <name> --status <blocked\|done\|idle\|working> --timeout <ms>` |
 | Read agent output (busy-gated) | `mtyx agent read <name> --source recent-unwrapped --lines 60` |

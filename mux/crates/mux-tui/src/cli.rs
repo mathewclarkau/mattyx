@@ -159,7 +159,18 @@ pub(crate) const VERBS: &[VerbSpec] = &[
     },
     VerbSpec {
         name: "run",
-        allowed: &["command", "pane", "new-workspace", "cwd", "name", "cols", "rows"],
+        allowed: &[
+            "command",
+            "pane",
+            "new-workspace",
+            "cwd",
+            "name",
+            "cols",
+            "rows",
+            // Issue #211: per-spawn env injection.
+            "env",
+            "env-file",
+        ],
         build: build_run,
         print: print_surface,
         stream: false,
@@ -535,7 +546,9 @@ pub(crate) const VERBS: &[VerbSpec] = &[
         // `run_command` (two RPCs); `build` documents the carried
         // flags.
         name: "agent-start",
-        allowed: &["name", "cwd", "env", "exec", "pane", "cols", "rows"],
+        // Issue #211: `env-file` joins `env` (new-tab/split deliberately
+        // do not grow it — plan D5).
+        allowed: &["name", "cwd", "env", "env-file", "exec", "pane", "cols", "rows"],
         build: build_agent_start,
         print: print_surface,
         stream: false,
@@ -1465,27 +1478,86 @@ fn build_new_tab(flags: &FlagMap) -> Result<Value, UsageError> {
     Ok(value)
 }
 
-/// Issue #76: `--exec -- <argv...>` (verbatim argv passthrough) and
-/// `--env K=V,K2=V2` (comma-separated pairs) → the socket command's
-/// `command` / `env` fields.
+/// Issue #76: `--exec -- <argv...>` (verbatim argv passthrough) → the
+/// socket command's `command` field, plus the env half via [`insert_env`].
 fn insert_exec_env(flags: &FlagMap, value: &mut Value) -> Result<(), UsageError> {
     if let Some(argv) = &flags.exec {
         value["command"] = json!(argv);
     }
+    insert_env(flags, value)
+}
+
+/// Issue #211: `--env K=V,K2=V2` and `--env-file <path>` → the socket
+/// command's `env` field (a string → string object, read client-side; the
+/// wire never carries a path). ONE KEY=VALUE splitter is shared by both
+/// sources; `--env` overrides `--env-file` (plan D4).
+fn insert_env(flags: &FlagMap, value: &mut Value) -> Result<(), UsageError> {
+    let mut map = serde_json::Map::new();
+    if let Some(path) = flags.optional("env-file") {
+        for (key, val) in read_env_file(&path)? {
+            map.insert(key, json!(val));
+        }
+    }
     if let Some(env) = flags.optional("env") {
-        let mut map = serde_json::Map::new();
         for pair in env.split(',') {
-            let Some((key, val)) = pair.split_once('=') else {
-                return Err(UsageError(format!("--env entries must be K=V (got {pair:?})")));
-            };
-            if key.is_empty() {
-                return Err(UsageError("--env keys cannot be empty".to_string()));
-            }
+            let (key, val) = split_env_entry(pair).map_err(|e| match e {
+                EnvEntryError::MissingEq => {
+                    UsageError(format!("--env entries must be K=V (got {pair:?})"))
+                }
+                EnvEntryError::EmptyKey => UsageError("--env keys cannot be empty".to_string()),
+            })?;
             map.insert(key.to_string(), json!(val));
         }
+    }
+    // Default behaviour is unchanged: an empty env/file emits no key at all.
+    if !map.is_empty() {
         value["env"] = Value::Object(map);
     }
     Ok(())
+}
+
+/// Issue #211: why a `KEY=VALUE` entry could not be split. Deliberately
+/// carries no text — a malformed entry may be a secret, and the callers
+/// must never echo it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EnvEntryError {
+    MissingEq,
+    EmptyKey,
+}
+
+/// Issue #211: ONE splitter for both `--env` pairs and `--env-file` lines.
+/// Splits on the FIRST `=`, so a value may itself contain one; the key must
+/// be non-empty, the value may be empty; neither side is trimmed.
+fn split_env_entry(entry: &str) -> Result<(&str, &str), EnvEntryError> {
+    let Some((key, val)) = entry.split_once('=') else {
+        return Err(EnvEntryError::MissingEq);
+    };
+    if key.is_empty() {
+        return Err(EnvEntryError::EmptyKey);
+    }
+    Ok((key, val))
+}
+
+/// Issue #211: read a `--env-file` (line-oriented `KEY=VALUE`). Blank lines
+/// and `#` comment lines (first non-blank char) are skipped; entries go
+/// through [`split_env_entry`]; a repeated key keeps the later line. Errors
+/// name the path (and the line number for a malformed line) but NEVER the
+/// line text — it may be a secret.
+fn read_env_file(path: &str) -> Result<Vec<(String, String)>, UsageError> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|err| UsageError(format!("failed to read --env-file {path:?}: {err}")))?;
+    let mut entries = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let (key, val) = split_env_entry(line).map_err(|_| {
+            UsageError(format!("--env-file {path:?} line {} is not K=V", index + 1))
+        })?;
+        entries.push((key.to_string(), val.to_string()));
+    }
+    Ok(entries)
 }
 
 /// Parse a leading `---` frontmatter block from an agent prompt file
@@ -1948,6 +2020,9 @@ fn build_run(flags: &FlagMap) -> Result<Value, UsageError> {
     }
     flags.insert_optional_string(&mut value, "name");
     flags.insert_optional_size(&mut value)?;
+    // Issue #211: `run`'s argv rides `argv`, so this must NOT go through
+    // `insert_exec_env` (which would write `command`).
+    insert_env(flags, &mut value)?;
     Ok(value)
 }
 
@@ -3880,6 +3955,140 @@ mod tests {
         assert_eq!(built["name"], json!("demo"));
         assert_eq!(built["cwd"], json!("/tmp"));
         assert_eq!(built["command"], json!(["bash", "-c", "sleep 1"]));
+    }
+
+    // --- issue #211: per-spawn env injection on `run` (+ --env-file) ---
+
+    /// Write `contents` to a unique temp env-file and hand back its path.
+    fn write_env_file(tag: &str, contents: &str) -> PathBuf {
+        let path = unique_tmp(tag);
+        std::fs::write(&path, contents).unwrap();
+        path
+    }
+
+    /// Build `argv` through the real parser + verb builder, returning the
+    /// wire value or the `UsageError` message.
+    fn build_argv(argv: &[&str]) -> Result<Value, String> {
+        let parsed = parse_ok(argv);
+        (parsed.verb.build)(&parsed.flags).map_err(|err| err.0)
+    }
+
+    /// `run --env A=B,C=D -- sh` → `argv` carries the child argv, `env`
+    /// carries the pairs, and no `command` key is emitted (`run`'s argv
+    /// must never ride the shell-string field).
+    #[test]
+    fn run_accepts_env_pairs_before_argv() {
+        let built = build_argv(&["run", "--env", "A=B,C=D", "--", "sh"]).unwrap();
+        assert_eq!(built["argv"], json!(["sh"]));
+        assert_eq!(built["env"], json!({"A": "B", "C": "D"}));
+        assert!(built.get("command").is_none(), "run argv must not ride command: {built}");
+    }
+
+    /// The `--env=A=...` spelling and a value that itself contains `=`.
+    #[test]
+    fn run_accepts_equals_form_and_values_with_equals() {
+        let built = build_argv(&["run", "--env=A=b=c", "--", "sh"]).unwrap();
+        assert_eq!(built["env"]["A"], json!("b=c"));
+    }
+
+    /// `--env-file` alone: line-oriented KEY=VALUE, comments/blank lines
+    /// skipped, values may contain `=`, and an empty value is allowed.
+    #[test]
+    fn run_env_file_parses_lines_and_values_with_equals() {
+        let path = write_env_file("211-lines", "K1=v1\n# c\n\nK2=a=b\nK3=\n");
+        let built = build_argv(&["run", "--env-file", path.to_str().unwrap(), "--", "sh"])
+            .unwrap();
+        assert_eq!(built["env"], json!({"K1": "v1", "K2": "a=b", "K3": ""}));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// D4: `--env` (inline) overrides `--env-file`; non-overridden file
+    /// entries survive. Within one source the later entry wins.
+    #[test]
+    fn run_env_overrides_env_file() {
+        let path = write_env_file("211-override", "A=from_file\nB=from_file\nA=later_file\n");
+        let built = build_argv(&[
+            "run",
+            "--env-file",
+            path.to_str().unwrap(),
+            "--env",
+            "A=from_flag",
+            "--",
+            "sh",
+        ])
+        .unwrap();
+        assert_eq!(built["env"]["A"], json!("from_flag"));
+        assert_eq!(built["env"]["B"], json!("from_file"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A malformed line names the path + line number only — never the
+    /// line text (it may be a secret). A missing file names the path.
+    #[test]
+    fn run_env_file_errors_never_contain_the_line() {
+        let path = write_env_file("211-bad", "GOOD=1\nAPI_KEY sk-live-secret\n");
+        let err = build_argv(&["run", "--env-file", path.to_str().unwrap(), "--", "sh"])
+            .unwrap_err();
+        assert!(err.contains("env-file"), "got {err:?}");
+        assert!(err.contains("line 2"), "got {err:?}");
+        assert!(!err.contains("sk-live-secret"), "error must not echo the line: {err:?}");
+        let _ = std::fs::remove_file(&path);
+
+        let missing = unique_tmp("211-missing");
+        let err = build_argv(&["run", "--env-file", missing.to_str().unwrap(), "--", "sh"])
+            .unwrap_err();
+        assert!(err.contains("failed to read --env-file"), "got {err:?}");
+        assert!(err.contains(missing.to_str().unwrap()), "got {err:?}");
+    }
+
+    /// Default behaviour is unchanged: no `env` flag → no `env` key.
+    #[test]
+    fn run_without_env_has_no_env_key() {
+        let built = build_argv(&["run", "--", "sh"]).unwrap();
+        assert!(built.get("env").is_none(), "default run must stay env-less: {built}");
+    }
+
+    /// `agent start` accepts `--env-file` too (it rides `build_new_tab`),
+    /// while `new-tab` keeps rejecting it (D5 fence).
+    #[test]
+    fn agent_start_accepts_env_file() {
+        let path = write_env_file("211-agent", "BAZ=a=b\n");
+        let parsed = parse_ok(&[
+            "agent-start",
+            "--name",
+            "coder",
+            "--env-file",
+            path.to_str().unwrap(),
+            "--exec",
+            "--",
+            "claude",
+        ]);
+        assert_eq!(parsed.verb.name, "agent-start");
+        let new_tab = build_new_tab(&parsed.flags).unwrap();
+        assert_eq!(new_tab["env"], json!({"BAZ": "a=b"}));
+        assert_eq!(new_tab["command"], json!(["claude"]));
+        let _ = std::fs::remove_file(&path);
+
+        let err = parse_err(&[
+            "new-tab",
+            "--env-file",
+            path.to_str().unwrap(),
+            "--exec",
+            "--",
+            "ls",
+        ]);
+        assert_eq!(err, "unknown flag --env-file for new-tab");
+    }
+
+    /// The pre-#211 `--env` error strings stay byte-for-byte identical.
+    #[test]
+    fn run_env_error_strings_are_unchanged() {
+        let err = build_argv(&["run", "--env", "NOEQ", "--", "sh"]).unwrap_err();
+        assert!(err.contains("--env entries must be K=V"), "got {err:?}");
+
+        let err = build_argv(&["run", "--env", "=v", "--", "sh"]).unwrap_err();
+        assert_eq!(err, "--env keys cannot be empty");
+        assert!(!err.contains("=v"), "error must not echo the value: {err:?}");
     }
 
     /// The noun's other two rewrites land on existing verbs

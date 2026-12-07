@@ -413,6 +413,158 @@ fn agent_prompt_shape_and_blocked_gate() {
     assert!(forced["data"]["surface"].is_number(), "data.surface must be a number: {forced}");
 }
 
+/// Issue #211: `run` accepts an optional `env` object and the injection is
+/// NOT echoed — the reply keeps its pre-#211 key set and never carries a
+/// value. The value reaching the child is proven through the PTY itself.
+#[test]
+fn run_env_shape_and_values_are_not_echoed() {
+    let server = mux_with_workspace("wire-run-env-echo");
+    let resp = rpc(
+        &server.sock,
+        json!({
+            "id": 20,
+            "cmd": "run",
+            "argv": ["/bin/sh", "-c", "echo FOO=$FOO; sleep 60"],
+            // `MTYX211_PROBE` is the probe var for the daemon-environ and
+            // no-echo assertions; `FOO` is what the pinned child argv echoes.
+            "env": {"MTYX211_PROBE": "secretval-211", "FOO": "secretval-211"},
+            "new_workspace": true,
+        }),
+    );
+    assert_envelope(&resp, 20);
+
+    // Reply shape is unchanged by the request's additive field.
+    let data = resp["data"].as_object().expect("run data must be an object");
+    let mut keys: Vec<&str> = data.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        vec!["pane", "screen", "surface", "workspace"],
+        "run reply key set must stay exactly the pre-#211 set: {resp}"
+    );
+    assert!(
+        !serde_json::to_string(&resp).unwrap().contains("secretval-211"),
+        "the env VALUE must never be echoed in the reply: {resp}"
+    );
+
+    // ...but it did reach the child: the pane prints it.
+    let surface = data["surface"].as_u64().expect("data.surface must be a number");
+    let seen = wait_for(
+        || {
+            let screen = rpc(
+                &server.sock,
+                json!({"id": 21, "cmd": "read-screen", "surface": surface}),
+            );
+            let text = screen["data"]["text"].as_str().unwrap_or("");
+            text.contains("secretval-211").then(|| text.to_string())
+        },
+        Duration::from_secs(10),
+    );
+    if seen.is_none() {
+        let screen = rpc(
+            &server.sock,
+            json!({"id": 22, "cmd": "read-screen", "surface": surface}),
+        );
+        panic!("the injected env must reach the child's PTY: {screen}");
+    }
+}
+
+/// Issue #211: the injected env reaches the TARGET child only. A second
+/// `run` into the same pane without `env` sees nothing, the seeded sibling
+/// surface never sees it, and the test process (which hosts the daemon
+/// in-process) never has the variable in its own environment.
+#[test]
+fn run_env_reaches_target_child_only() {
+    let server = mux_with_workspace("wire-run-env-scope");
+    let first = rpc(
+        &server.sock,
+        json!({
+            "id": 30,
+            "cmd": "run",
+            "argv": ["/bin/sh", "-c", "echo FOO=[$FOO]; sleep 60"],
+            "env": {"MTYX211_PROBE": "secretval-211"},
+            "new_workspace": true,
+        }),
+    );
+    assert_envelope(&first, 30);
+    let pane = first["data"]["pane"].as_u64().expect("data.pane must be a number");
+
+    let second = rpc(
+        &server.sock,
+        json!({
+            "id": 31,
+            "cmd": "run",
+            "argv": ["/bin/sh", "-c", "echo FOO=[$FOO]; sleep 60"],
+            "pane": pane,
+        }),
+    );
+    assert_envelope(&second, 31);
+    let second_surface = second["data"]["surface"].as_u64().expect("data.surface");
+
+    // The second child (no env) prints an empty FOO=[] and never the value.
+    let seen = wait_for(
+        || {
+            let screen = rpc(
+                &server.sock,
+                json!({"id": 32, "cmd": "read-screen", "surface": second_surface}),
+            );
+            let text = screen["data"]["text"].as_str().unwrap_or("");
+            (text.contains("FOO=[]")).then(|| text.to_string())
+        },
+        Duration::from_secs(10),
+    );
+    let text = seen.expect("the env-less child must print FOO=[]");
+    assert!(
+        !text.contains("secretval-211"),
+        "a sibling spawn must not inherit the injection: {text:?}"
+    );
+
+    // The pre-seeded /bin/cat sibling never receives it either.
+    let sibling = rpc(
+        &server.sock,
+        json!({"id": 33, "cmd": "read-screen", "surface": server.surface}),
+    );
+    let sibling_text = sibling["data"]["text"].as_str().unwrap_or("");
+    assert!(
+        !sibling_text.contains("secretval-211"),
+        "an unrelated sibling surface must never see the value: {sibling_text:?}"
+    );
+
+    // Nor did the daemon process take it into its own environment.
+    assert!(
+        std::env::var_os("MTYX211_PROBE").is_none(),
+        "the daemon must not inject env into its own process"
+    );
+}
+
+/// Issue #211: without `env` the request/reply contract is byte-identical
+/// to pre-#211 (default behaviour unchanged; additive only).
+#[test]
+fn run_without_env_reply_shape_is_unchanged() {
+    let server = mux_with_workspace("wire-run-no-env");
+    let resp = rpc(
+        &server.sock,
+        json!({
+            "id": 40,
+            "cmd": "run",
+            "argv": ["/bin/sh", "-c", "sleep 60"],
+            "new_workspace": true,
+        }),
+    );
+    assert_envelope(&resp, 40);
+
+    let data = resp["data"].as_object().expect("run data must be an object");
+    let mut keys: Vec<&str> = data.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        vec!["pane", "screen", "surface", "workspace"],
+        "env-less run reply key set must be unchanged: {resp}"
+    );
+    assert!(resp.get("env").is_none(), "the reply must never carry env: {resp}");
+    assert!(data.get("env").is_none(), "the reply data must never carry env: {resp}");
+}
+
 /// Issue #144: CI drift check that `mux/docs/protocol.md`'s compatibility
 /// matrix stays synchronized with `mux_core::PROTOCOL_VERSION` and names the
 /// golden wire-contract tests that pin it.
