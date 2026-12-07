@@ -46,7 +46,7 @@ jobs:
           # preinstalled LLVM (pointed at via LIBCLANG_PATH in the
           # Windows-only step below); zig's .zip handling and the .exe
           # suffix are in bootstrap.sh's OS table and matrix math.
-          - os: windows-latest
+          - os: windows-2022
             arch: x86_64
             zig_os: windows
             exe_suffix: ".exe"
@@ -102,7 +102,7 @@ jobs:
         uses: dtolnay/rust-toolchain@f08ac54821369508305fcb9e0121ec6e30ae9ada # 1.97.0
 
       - name: Point bindgen at LLVM (Windows)
-        # windows-latest ships LLVM at C:\Program Files\LLVM with clang
+        # windows-2022 (pinned, issue #219: windows-latest bumped to MSVC 14.52 which needs clang >= 22, too new for zig 0.15.2) ships LLVM at C:\Program Files\LLVM with clang
         # on PATH but not always discoverable by libclang-sys's probing;
         # LIBCLANG_PATH is the documented override. ghostty-vt-sys/build.rs
         # separately probes `clang` on PATH for the resource-dir headers,
