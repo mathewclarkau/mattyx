@@ -1146,6 +1146,11 @@ fn create_dir_all_tracked(dir: &Path) -> std::io::Result<bool> {
 /// Issue #86: does this process own `dir` (same uid as the daemon)?
 /// Used to decide whether restricting the directory to 0700 is a
 /// legitimate hardening step or an intrusion into someone else's tree.
+/// Deliberately lstat-only: a symlink is never "ours" here, which is
+/// what keeps an explicit `--socket` under a symlinked dir on the
+/// warn-and-leave-permissions-alone path. The default runtime dir goes
+/// through [`check_default_runtime_dir`] instead, which resolves the
+/// link (issue #197).
 /// Non-unix: always false (no uid concept; `restrict_permissions` is a
 /// no-op there anyway).
 #[cfg(unix)]
@@ -1163,6 +1168,70 @@ fn dir_owned_by_us(_dir: &Path) -> bool {
     false
 }
 
+/// Issue #197: gate for the *default* runtime directory
+/// (`$XDG_RUNTIME_DIR/mtyx-<uid>`), which a user may legitimately point
+/// at a directory they own through a symlink (`mtyx-<uid>` redirected).
+/// Refusing any symlink outright left those users with a daemon that
+/// could not start at all.
+///
+/// Resolves `dir` and gates on the ownership of the *resolved* directory:
+///
+/// - `Ok(None)` — a plain directory owned by `uid`: bind, as before.
+/// - `Ok(Some(resolved))` — `dir` is a symlink whose canonical target is
+///   a directory owned by `uid`: bind, and the caller must name
+///   `resolved` in a warning (a link is never followed silently) and put
+///   the 0700 on that target — `restrict_permissions` refuses the link
+///   itself.
+/// - `Err` — the resolved directory is someone else's, or the link does
+///   not resolve: refuse to bind, exactly as for a foreign plain dir.
+///
+/// `uid` is a parameter only so tests can pose as another user without
+/// root; the bind path passes `libc::getuid()`.
+#[cfg(unix)]
+fn check_default_runtime_dir(dir: &Path, uid: u32) -> anyhow::Result<Option<PathBuf>> {
+    use std::os::unix::fs::MetadataExt;
+    let refuse_uninspectable = |e: std::io::Error| {
+        anyhow::anyhow!(
+            "runtime directory {} cannot be inspected ({}); refusing to bind",
+            dir.display(),
+            e
+        )
+    };
+    let meta = std::fs::symlink_metadata(dir).map_err(refuse_uninspectable)?;
+    // Only a symlink needs resolving: for a plain directory the lstat
+    // above already describes the directory we would bind in.
+    let resolved = if meta.file_type().is_symlink() {
+        Some(std::fs::canonicalize(dir).map_err(|e| {
+            anyhow::anyhow!(
+                "runtime directory {} is a symlink that cannot be resolved ({}); refusing to bind",
+                dir.display(),
+                e
+            )
+        })?)
+    } else {
+        None
+    };
+    // `metadata` is right for both arms: `dir` is known not to be a
+    // symlink, and a canonical path has none left in it.
+    let target =
+        std::fs::metadata(resolved.as_deref().unwrap_or(dir)).map_err(refuse_uninspectable)?;
+    if target.is_dir() && target.uid() == uid {
+        return Ok(resolved);
+    }
+    match resolved {
+        Some(resolved) => anyhow::bail!(
+            "runtime directory {} is a symlink to {}, which is not a directory owned by this user; \
+             refusing to bind",
+            dir.display(),
+            resolved.display()
+        ),
+        None => anyhow::bail!(
+            "runtime directory {} is not a directory owned by this user; refusing to bind",
+            dir.display()
+        ),
+    }
+}
+
 /// Bind the socket and serve connections on background threads.
 pub fn serve(mux: Arc<Mux>, path: Option<PathBuf>) -> anyhow::Result<PathBuf> {
     let explicit = path.is_some();
@@ -1177,14 +1246,29 @@ pub fn serve(mux: Arc<Mux>, path: Option<PathBuf>) -> anyhow::Result<PathBuf> {
         // socket itself is still chmod 0600 below and peer-authed above.
         let created = create_dir_all_tracked(dir)?;
         let default_runtime_dir = !explicit;
+        // Issue #197: the default runtime dir may be a symlink to a
+        // directory this user owns. The gate below resolves it and keys
+        // on the RESOLVED directory's ownership; a link it followed comes
+        // back as `Some(resolved)` so the warning names the target and
+        // the 0700 lands there — never on the link. The explicit-socket
+        // branch (`else` below) is untouched: it never resolves links.
         #[cfg(unix)]
-        if default_runtime_dir && !dir_owned_by_us(dir) {
-            anyhow::bail!(
-                "runtime directory {} is not owned by this user or is a symlink; refusing to bind",
-                dir.display()
+        let followed_link = if default_runtime_dir {
+            check_default_runtime_dir(dir, unsafe { libc::getuid() })?
+        } else {
+            None
+        };
+        #[cfg(not(unix))]
+        let followed_link: Option<PathBuf> = None;
+        if let Some(resolved) = followed_link {
+            eprintln!(
+                "mtyx: warning: runtime directory {} is a symlink to {} (owned by this user); \
+                 binding in the target",
+                dir.display(),
+                resolved.display()
             );
-        }
-        if created || dir_owned_by_us(dir) {
+            platform::restrict_directory(&resolved)?;
+        } else if created || dir_owned_by_us(dir) {
             platform::restrict_directory(dir)?;
         } else {
             if default_runtime_dir {
@@ -3945,6 +4029,10 @@ mod tests {
         }
     }
 
+    /// Issue #86, and deliberately still true after #197: `dir_owned_by_us`
+    /// is lstat-only, so it keeps the explicit-`--socket` branch from ever
+    /// chmod'ing through a link. The default runtime dir is gated by
+    /// `check_default_runtime_dir` instead (tests below).
     #[cfg(unix)]
     #[test]
     fn dir_owned_by_us_rejects_symlink() {
@@ -3959,6 +4047,202 @@ mod tests {
         std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
         assert!(!dir_owned_by_us(&link_dir), "symlinked directory must not pass ownership check");
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Issue #197: a uid guaranteed not to be this process's, so a test
+    /// can pose as "the daemon runs as someone else" without root. Wraps
+    /// for `uid_t::MAX`.
+    #[cfg(unix)]
+    fn some_other_uid() -> u32 {
+        unsafe { libc::getuid() }.wrapping_add(1)
+    }
+
+    /// Issue #197 fixture: `<tmp>/mtyx-srv-197-<tag>-<pid>/` holding
+    /// `real/` (a directory this user owns) and `link -> real`. Returns
+    /// `(base, real, link)`; the caller removes `base`.
+    #[cfg(unix)]
+    fn symlinked_runtime_dir(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let base = std::env::temp_dir().join(format!("mtyx-srv-197-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let real = base.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        (base, real, link)
+    }
+
+    /// Issue #197: a plain (non-symlink) default runtime dir this user
+    /// owns keeps the pre-#197 behaviour — bind, nothing to resolve.
+    #[cfg(unix)]
+    #[test]
+    fn default_runtime_dir_plain_owned_dir_needs_no_resolution() {
+        let me = unsafe { libc::getuid() };
+        let (base, real, _link) = symlinked_runtime_dir("plain");
+        assert_eq!(check_default_runtime_dir(&real, me).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Issue #197 case 1: the default runtime dir is a symlink to a
+    /// directory this user owns → the gate lets the daemon bind and hands
+    /// back the resolved target so the caller can name it. A chain of
+    /// links resolves all the way to the real directory.
+    #[cfg(unix)]
+    #[test]
+    fn default_runtime_dir_symlink_to_owned_target_is_followed() {
+        let me = unsafe { libc::getuid() };
+        let (base, real, link) = symlinked_runtime_dir("owned");
+        let real = real.canonicalize().unwrap();
+
+        assert_eq!(check_default_runtime_dir(&link, me).unwrap(), Some(real.clone()));
+
+        // link -> link2 -> real: the target named is the real directory,
+        // not the intermediate link.
+        let link2 = base.join("link2");
+        std::os::unix::fs::symlink(&link, &link2).unwrap();
+        assert_eq!(check_default_runtime_dir(&link2, me).unwrap(), Some(real));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Issue #197 case 2: a symlink whose target is NOT owned by the
+    /// daemon's user is still refused, and the refusal names the resolved
+    /// target — a link is never followed out of the user's space silently.
+    #[cfg(unix)]
+    #[test]
+    fn default_runtime_dir_symlink_to_foreign_target_is_refused_naming_target() {
+        let (base, real, link) = symlinked_runtime_dir("foreign-link");
+        let real = real.canonicalize().unwrap();
+        let err = check_default_runtime_dir(&link, some_other_uid())
+            .expect_err("a link into someone else's directory must be refused");
+        let msg = err.to_string();
+        assert!(msg.contains(&link.display().to_string()), "must name the link: {msg}");
+        assert!(msg.contains(&real.display().to_string()), "must name the resolved target: {msg}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Issue #197 case 3: a plain directory owned by another user is still
+    /// refused, exactly as before #197 — and is not reported as a link.
+    #[cfg(unix)]
+    #[test]
+    fn default_runtime_dir_foreign_owned_dir_is_refused() {
+        let (base, real, _link) = symlinked_runtime_dir("foreign-dir");
+        let err = check_default_runtime_dir(&real, some_other_uid())
+            .expect_err("a directory owned by another user must be refused");
+        let msg = err.to_string();
+        assert!(msg.contains(&real.display().to_string()), "must name the directory: {msg}");
+        assert!(!msg.contains("symlink"), "a plain directory is not a link: {msg}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Issue #197: a symlink that does not resolve (dangling) is refused
+    /// outright — there is no directory to vouch for, so it is neither
+    /// "owned" nor meaningfully "someone else's".
+    #[cfg(unix)]
+    #[test]
+    fn default_runtime_dir_unresolvable_symlink_is_refused() {
+        let base =
+            std::env::temp_dir().join(format!("mtyx-srv-197-dangling-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let dangling = base.join("dangling");
+        std::os::unix::fs::symlink(base.join("missing"), &dangling).unwrap();
+        let me = unsafe { libc::getuid() };
+        let err =
+            check_default_runtime_dir(&dangling, me).expect_err("a dangling link must be refused");
+        assert!(err.to_string().contains("cannot be resolved"), "unexpected refusal: {err}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Issue #197 end to end: with `$XDG_RUNTIME_DIR/mtyx-<uid>` a symlink
+    /// to a directory this user owns, the daemon BINDS. Before #197 this
+    /// exact layout bailed with "... or is a symlink; refusing to bind".
+    /// The 0700 lands on the resolved target (`restrict_permissions`
+    /// refuses the link, which stays a link), and the socket is reachable
+    /// through the link — the path every client computes.
+    #[cfg(unix)]
+    #[test]
+    fn serve_binds_default_runtime_dir_symlinked_to_owned_target() {
+        use crate::{Mux, PipeTransport, SurfaceOptions};
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::OnceLock;
+
+        let base = std::env::temp_dir().join(format!("mtyx-srv-197-serve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let real = base.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        // Not 0700 to start with, so the restrict below is observable.
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // PTY-free (issue #215): no workspace is ever created, so nothing
+        // is spawned and the daemon only ever answers `identify`.
+        static MUX: OnceLock<Arc<Mux>> = OnceLock::new();
+        let mux = MUX.get_or_init(|| {
+            Mux::new("issue197", PipeTransport::new().options(SurfaceOptions::default()))
+        });
+
+        // The default runtime dir is read from the env on every call; no
+        // other lib test consults it, and the env is restored below
+        // BEFORE any assertion so a panic cannot leak it to sibling tests.
+        let prev = std::env::var_os("XDG_RUNTIME_DIR");
+        std::env::set_var("XDG_RUNTIME_DIR", &base);
+        let runtime_dir = platform::runtime_dir();
+        let linked = std::os::unix::fs::symlink(&real, &runtime_dir);
+        let bound = match linked {
+            Ok(()) => serve(mux.clone(), None),
+            Err(e) => Err(anyhow::anyhow!("symlink fixture failed: {}", e)),
+        };
+        match prev {
+            Some(v) => std::env::set_var("XDG_RUNTIME_DIR", v),
+            None => std::env::remove_var("XDG_RUNTIME_DIR"),
+        }
+
+        let sock = bound.expect("daemon must bind a symlinked default runtime dir");
+        assert_eq!(sock, runtime_dir.join("issue197.sock"));
+        assert!(real.join("issue197.sock").exists(), "socket must live in the resolved target");
+        assert!(
+            std::fs::symlink_metadata(&runtime_dir).unwrap().file_type().is_symlink(),
+            "the runtime dir must stay a symlink"
+        );
+        let mode = std::fs::metadata(&real).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "0700 must land on the resolved target");
+
+        // The client path: connect through the link.
+        let ident = rpc(&sock, json!({"id": 1, "cmd": "identify"}));
+        assert_eq!(ident["ok"], json!(true), "identify through the symlinked dir: {ident}");
+
+        let _ = std::fs::remove_file(&sock);
+        let _ = std::fs::remove_file(pid_path(&sock));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Issue #197 AC3: the explicit `--socket` branch is untouched. For a
+    /// socket in a symlinked directory it still warns, leaves the
+    /// permissions alone (no 0700 on the target) and binds — exactly as
+    /// before the fix.
+    #[cfg(unix)]
+    #[test]
+    fn serve_explicit_socket_under_symlinked_dir_leaves_permissions_alone() {
+        use crate::{Mux, PipeTransport, SurfaceOptions};
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::OnceLock;
+
+        let (base, real, link) = symlinked_runtime_dir("explicit");
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+        static MUX: OnceLock<Arc<Mux>> = OnceLock::new();
+        let mux = MUX.get_or_init(|| {
+            Mux::new("issue197-explicit", PipeTransport::new().options(SurfaceOptions::default()))
+        });
+
+        let sock = link.join("explicit.sock");
+        serve(mux.clone(), Some(sock.clone()))
+            .expect("an explicit socket under a symlinked dir must bind");
+        assert!(real.join("explicit.sock").exists(), "socket must live in the target");
+        let mode = std::fs::metadata(&real).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755, "an explicit path must not chmod the target");
+
+        let _ = std::fs::remove_file(&sock);
+        let _ = std::fs::remove_file(pid_path(&sock));
         let _ = std::fs::remove_dir_all(&base);
     }
 
