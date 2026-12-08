@@ -1365,7 +1365,18 @@ mod tests {
         std::thread::spawn(move || {
             while !thread_stop.load(Ordering::Acquire) {
                 let stream = match thread_listener.accept() {
-                    Ok((stream, _)) => stream,
+                    Ok((stream, _)) => {
+                        // BSD/macOS: an accepted socket inherits the
+                        // listener's O_NONBLOCK (Linux does not), so the
+                        // read_line below would return WouldBlock before the
+                        // client's request arrives and the dropped stream
+                        // would surface as EPIPE at the client's write_all —
+                        // deterministic on macOS runners, impossible on Linux
+                        // (PR #233 CI, 2/2). Restore blocking, as
+                        // mux-core/src/browser.rs does after its accept.
+                        let _ = stream.set_nonblocking(false);
+                        stream
+                    }
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(5));
                         continue;
