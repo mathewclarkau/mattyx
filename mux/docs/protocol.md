@@ -18,11 +18,11 @@ The client (`mtyx <verb>`) resolves the daemon socket in this order:
 
 ## identify
 
-`identify` reports the protocol version and, since protocol 7 (issue #88), a `capabilities` record for feature negotiation. The defined capabilities are `input-ack`: confirmed (receipted) `send` — see [Confirmed Input](#confirmed-input-receipted-send) — and, since protocol 8 (issue #176, additive), `osc7501`: in-band OSC 7501 agent status (see [In-band agent status](#in-band-agent-status-osc-7501)). A client wanting confirmed input must gate on `capabilities["input-ack"] == true` and refuse (structured `legacy_host_receipt_rejected` error) against a daemon lacking it, never silently downgrade. A client that wants OSC 7501 `agent-state-changed` events to parse can gate on `capabilities["osc7501"] == true`. Issue #213 adds three more additive keys: `reload-config` (the `reload-config` verb), `window-title` (`set-window-title`/`clear-window-title`) and `scroll-changed` (`scroll-changed` events on `subscribe` streams) — see [Control verbs](#control-verbs-ping-reload-config-window-title-issue-213).
+`identify` reports the protocol version and, since protocol 7 (issue #88), a `capabilities` record for feature negotiation. The defined capabilities are `input-ack`: confirmed (receipted) `send` — see [Confirmed Input](#confirmed-input-receipted-send) — and, since protocol 8 (issue #176, additive), `osc7501`: in-band OSC 7501 agent status (see [In-band agent status](#in-band-agent-status-osc-7501)). A client wanting confirmed input must gate on `capabilities["input-ack"] == true` and refuse (structured `legacy_host_receipt_rejected` error) against a daemon lacking it, never silently downgrade. A client that wants OSC 7501 `agent-state-changed` events to parse can gate on `capabilities["osc7501"] == true`. Issue #213 adds three more additive keys: `reload-config` (the `reload-config` verb), `window-title` (`set-window-title`/`clear-window-title`) and `scroll-changed` (`scroll-changed` events on `subscribe` streams) — see [Control verbs](#control-verbs-ping-reload-config-window-title-issue-213). Issue #214 adds the additive `respawn` key: re-run a dead pane's recorded command in place — see [respawn](#respawn-issue-214).
 
 ```json
 {"id":1,"cmd":"identify"}
-{"id":1,"ok":true,"data":{"app":"mtyx","version":"...","protocol":8,"capabilities":{"input-ack":true,"osc7501":true,"reload-config":true,"window-title":true,"scroll-changed":true},"session":"main","pid":12345}}
+{"id":1,"ok":true,"data":{"app":"mtyx","version":"...","protocol":8,"capabilities":{"input-ack":true,"osc7501":true,"reload-config":true,"window-title":true,"scroll-changed":true,"respawn":true},"session":"main","pid":12345}}
 ```
 
 ## Reply Envelope
@@ -39,7 +39,7 @@ Responses have this shape:
 
 ## Compatibility Promise
 
-`PROTOCOL_VERSION` (currently **8**) increments on breaking wire changes; additive changes (new commands, new optional request fields, new reply keys, new event kinds) do not bump it. The issue #213 control verbs (`ping`, `reload-config`, `set-window-title`, `clear-window-title`) and their `scroll-changed`/`config-reload-requested`/`window-title-requested` events are additive in exactly this sense: `PROTOCOL_VERSION` stays 8 and the three new `identify` capability keys advertise them. Consumers pin by checking `identify`'s `protocol` field and gating optional features on the `capabilities` record rather than on version arithmetic. The golden wire-shape tests in `mux-core/tests/wire_contract.rs` pin the reply shape of the read-only command families so a shape cannot silently drift.
+`PROTOCOL_VERSION` (currently **8**) increments on breaking wire changes; additive changes (new commands, new optional request fields, new reply keys, new event kinds) do not bump it. The issue #213 control verbs (`ping`, `reload-config`, `set-window-title`, `clear-window-title`) and their `scroll-changed`/`config-reload-requested`/`window-title-requested` events are additive in exactly this sense: `PROTOCOL_VERSION` stays 8 and the three new `identify` capability keys advertise them. Issue #214's `respawn` verb is additive the same way (`PROTOCOL_VERSION` stays 8; `capabilities["respawn"]` advertises it). Consumers pin by checking `identify`'s `protocol` field and gating optional features on the `capabilities` record rather than on version arithmetic. The golden wire-shape tests in `mux-core/tests/wire_contract.rs` pin the reply shape of the read-only command families so a shape cannot silently drift.
 
 ### Protocol Compatibility Matrix (`PROTOCOL_VERSION = 8`)
 
@@ -55,6 +55,7 @@ Responses have this shape:
 | **Spawn env (`run`.`env`, issue #211)** | ignored — spawns without injection | Supported (`run_env_shape_and_values_are_not_echoed`, `run_env_reaches_target_child_only`) | Supported (additive field) |
 | **Fresh-output wait (`wait-for`.`new_only`, issue #212)** | ignored — scans the full screen, stale scrollback included; its reply lacks `new_only` | Supported (`test_r3_t2_wait_for_new_only_ignores_stale_scrollback`, `test_r3_t1_wait_for_new_only_matches_fresh_output`) | Supported (additive field) |
 | **Control verbs (`ping`, `reload-config`, `set-window-title`, `clear-window-title`, `scroll-changed`)** | unknown command (verbs absent) | Supported (`ping_envelope_and_data_shape`, `reload_config_emits_reload_and_keeps_panes_and_agents_mid_session`, `scroll_surface_emits_scroll_changed_on_subscribe_stream`) | Supported (additive) |
+| **Respawn verb (`respawn`)** | unknown command (verb absent) | Supported (`respawn_dead_pane_reruns_recorded_command_in_place`) | Supported (additive; `capabilities["respawn"]`) |
 <!-- PROTOCOL_COMPAT_MATRIX_END -->
 
 ## Command Contract
@@ -89,7 +90,7 @@ agent-send               agent-prompt                  agent-register
 wait-agent-status        wait-ready
 rename-session           layout-export                 layout-export-all
 layout-apply
-set-window-title         clear-window-title
+set-window-title         clear-window-title           respawn
 ```
 
 Notes on the mapping between CLI verbs and socket commands:
@@ -211,6 +212,32 @@ The reply shapes are pinned by `ping_envelope_and_data_shape`,
 `window_title_commands_return_empty_and_emit_requests`,
 `reload_config_emits_reload_and_keeps_panes_and_agents_mid_session` and
 `scroll_surface_emits_scroll_changed_on_subscribe_stream` in
+`mux-core/tests/wire_contract.rs`.
+
+### respawn (issue #214)
+
+`respawn` re-runs a dead pane's recorded command in place: a fresh child
+starts in the same pane id and the same tab slot. Death is the zombie-aware
+`is_alive(child_pid)` probe, so a pane whose child exited while descendants
+still hold the pty open stays in the tree and is respawnable (a cleanly
+exited pane is reaped and is simply `unknown pane`). The fresh surface
+replays the argv the pane recorded at spawn (the same per-pane recording
+`layout-export` uses), inherits the tab name, and re-seeds any registered
+agent name at Hook authority with its state reset to `unknown` until hooks
+re-report. A live pane is refused with the structured `pane_alive` code
+unless `force` is set (tmux `respawn-pane -k` semantics):
+
+```json
+{"id":6,"cmd":"respawn","pane":2}
+{"id":6,"ok":true,"data":{"surface":9,"pane":2}}
+{"id":7,"cmd":"respawn","pane":3}
+{"id":7,"ok":false,"error":"pane_alive: pane 3 is alive (surface 5); pass --force to kill and re-run it","code":"pane_alive"}
+```
+
+The reply shape is pinned by
+`respawn_dead_pane_reruns_recorded_command_in_place`,
+`respawn_dead_pane_keeps_agent_name_and_resets_state` and
+`respawn_refuses_live_pane_without_force` in
 `mux-core/tests/wire_contract.rs`.
 
 ### Read-only command shapes (pinned by golden tests)
