@@ -428,6 +428,9 @@ CLAUDE CODE HOOK INTEGRATION
       Lists recorded Claude Code sessions (session id, cwd, last event).
   mtyx claude resume <session-id>
       Opens a new pane in the recorded cwd and runs `claude --resume`.
+      `claude` comes from $MTYX_CLAUDE_BIN, else your login shell's PATH
+      ($SHELL -lc, then -ilc); an unresolvable or immediately-exiting
+      `claude` is reported as an error, not a vanished pane.
   mtyx claude hook
       Not for interactive use — this is what install-hooks points Claude
       Code's own hook config at.

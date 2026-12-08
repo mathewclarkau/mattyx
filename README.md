@@ -256,6 +256,13 @@ mtyx claude resume <session-id>  # new pane in the recorded cwd, runs claude --r
 ```
 Once installed, panes running Claude Code show status dots next to the git branch (amber while working, red when blocked, green when done).
 
+`resume` finds `claude` the way your panes do, not the way the daemon's inherited
+`PATH` does: `$MTYX_CLAUDE_BIN` if set, else your login shell's `PATH`
+(`$SHELL -lc`, then `$SHELL -ilc`), which is also handed to the new pane so a
+version-manager shim finds its interpreter. It fails with a named error when
+`claude` cannot be resolved, or when it exits within `MTYX_CLAUDE_RESUME_GRACE_MS`
+(default 1500) of spawn instead of starting a session.
+
 #### 2. Antigravity CLI (`agy`)
 ```bash
 mtyx antigravity install-hooks            # installs workspace-level hooks in .agents/hooks.json

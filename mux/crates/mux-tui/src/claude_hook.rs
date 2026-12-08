@@ -7,14 +7,44 @@
 //! child — see `Surface::spawn` in mux-core) and records the session in a
 //! local store that `sessions`/`resume` read back. A hook must never block
 //! or fail Claude Code's own turn, so every path here exits 0.
+//!
+//! `resume` relaunches a recorded session as `<claude> --resume <id>` in a
+//! new pane in its recorded cwd. The pane is an argv spawn — the session id
+//! never touches a shell string (SEC-05) — so `claude` is resolved *here*,
+//! before the pane exists, the way the user's panes would find it rather
+//! than the way the daemon's inherited environment does (issue #198: a
+//! nvm/asdf/pyenv install is invisible to a daemon whose PATH never saw the
+//! version manager). Order, first hit wins:
+//!
+//! 1. `$MTYX_CLAUDE_BIN` — an explicit path to the binary, used as given.
+//! 2. The user's login shell: `$SHELL -lc` is asked for its `PATH`, then
+//!    `$SHELL -ilc` if that PATH holds no `claude` (version-manager init
+//!    living only in `.zshrc`/`.bashrc` is common). The absolute path found
+//!    there is what gets spawned, and the login shell's `PATH` travels with
+//!    it as the pane's `PATH`, so a node-shebang shim finds its interpreter
+//!    the same way it would in a pane.
+//! 3. Bare `claude` on the daemon's `PATH` — the pre-#198 behaviour, kept
+//!    only for when no probe can run (no `$SHELL`, a shell that hangs past
+//!    the probe timeout, non-unix).
+//!
+//! Two diagnostics replace the one #193 deleted: a `claude` that cannot be
+//! resolved fails before any pane is opened, and the fresh pane is watched
+//! for `MTYX_CLAUDE_RESUME_GRACE_MS` (default 1500) — `claude --resume` is
+//! an interactive TUI, so a child that exits inside that window never
+//! started a session, and the failure is reported — quoting the pane's
+//! last output whenever a read landed in time — instead of a pane that
+//! silently vanishes.
 
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 #[cfg(windows)]
 use std::os::windows::io::AsRawHandle;
-use std::path::PathBuf;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use mux_core::platform::transport;
 use serde::{Deserialize, Serialize};
@@ -136,7 +166,8 @@ fn surface_id() -> Option<u64> {
 // ---------- socket client ----------
 // A minimal request/response round trip, independent of the `cli` module:
 // `hook` needs to never fail loudly, and `resume` needs the response data
-// (the new surface id), which the `cli` module only ever prints.
+// (the new surface id) and, since issue #198, the daemon's own `error`
+// text — which the `cli` module only ever prints.
 
 fn socket_path() -> PathBuf {
     if let Some(path) = std::env::var_os("MTYX_MUX_SOCKET") {
@@ -147,22 +178,55 @@ fn socket_path() -> PathBuf {
     mux_core::server::default_socket_path("main")
 }
 
-fn send_request(cmd: &str, mut params: Value) -> Option<Value> {
-    let stream = transport::connect(&socket_path()).ok()?;
+/// Why a request came back without data.
+#[derive(Debug)]
+enum RequestFailure {
+    /// Nothing answered on the control socket.
+    Unreachable(String),
+    /// The daemon answered `ok: false`; this is its `error` text verbatim
+    /// (e.g. `spawning pty child: …: No such file or directory (os error 2)`
+    /// when the argv it was handed cannot start).
+    Daemon(String),
+}
+
+impl std::fmt::Display for RequestFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RequestFailure::Unreachable(err) => {
+                write!(f, "no mtyx daemon answered at {} ({err})", socket_path().display())
+            }
+            RequestFailure::Daemon(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+/// One request/response round trip: the reply's `data` on `ok: true`
+/// (`None` if the reply carried none), else the failure that explains it.
+fn request(cmd: &str, mut params: Value) -> Result<Option<Value>, RequestFailure> {
+    use RequestFailure::Unreachable;
+    let stream = transport::connect(&socket_path()).map_err(|err| Unreachable(err.to_string()))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     params["cmd"] = json!(cmd);
     params["id"] = json!(1);
-    let mut line = serde_json::to_vec(&params).ok()?;
+    let mut line = serde_json::to_vec(&params).map_err(|err| Unreachable(err.to_string()))?;
     line.push(b'\n');
-    let mut writer = stream.try_clone_box().ok()?;
-    writer.write_all(&line).ok()?;
+    let mut writer = stream.try_clone_box().map_err(|err| Unreachable(err.to_string()))?;
+    writer.write_all(&line).map_err(|err| Unreachable(err.to_string()))?;
     let mut reader = BufReader::new(stream);
     let mut response_line = String::new();
-    reader.read_line(&mut response_line).ok()?;
-    let response: Value = serde_json::from_str(&response_line).ok()?;
-    (response.get("ok").and_then(Value::as_bool) == Some(true))
-        .then(|| response.get("data").cloned())
-        .flatten()
+    reader.read_line(&mut response_line).map_err(|err| Unreachable(err.to_string()))?;
+    let response: Value = serde_json::from_str(&response_line)
+        .map_err(|err| Unreachable(format!("malformed daemon reply: {err}")))?;
+    match (response.get("ok").and_then(Value::as_bool), response.get("error")) {
+        (Some(true), _) => Ok(response.get("data").cloned()),
+        (_, Some(Value::String(error))) => Err(RequestFailure::Daemon(error.clone())),
+        _ => Err(Unreachable("daemon reply carried neither ok nor error".to_string())),
+    }
+}
+
+/// The hook's view of [`request`]: best-effort, the data or nothing.
+fn send_request(cmd: &str, params: Value) -> Option<Value> {
+    request(cmd, params).ok().flatten()
 }
 
 // ---------- session store ----------
@@ -331,6 +395,194 @@ fn run_sessions() -> i32 {
     0
 }
 
+// ---------- resume ----------
+// Finding `claude` the way the user's panes do (issue #198). The brief
+// lives in the module docs; these are the knobs.
+
+/// Explicit `claude` binary path, used as given.
+const CLAUDE_BIN_ENV: &str = "MTYX_CLAUDE_BIN";
+/// Grace window, in milliseconds, that a resumed pane is watched for an
+/// immediate exit; `0` skips the watch.
+const RESUME_GRACE_ENV: &str = "MTYX_CLAUDE_RESUME_GRACE_MS";
+const DEFAULT_RESUME_GRACE: Duration = Duration::from_millis(1500);
+const RESUME_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// Login shells can be slow (nvm init) or hang (a profile that prompts);
+/// neither may hang `resume`. The interactive probe sources `.zshrc`-style
+/// rc files, so it gets more rope.
+const LOGIN_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const INTERACTIVE_LOGIN_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Printed before the environment so profile noise above it is ignored.
+const PATH_PROBE_MARKER: &str = "__MTYX_CLAUDE_PATH__";
+/// Runs under every shell that has `-l`: `echo` is a builtin everywhere
+/// and `env` reads the PATH straight from the environment, so no
+/// shell-specific quoting rules apply (`"$PATH"` is a list in fish).
+const PATH_PROBE_SCRIPT: &str = "echo __MTYX_CLAUDE_PATH__; env";
+
+const DAEMON_PATH_SOURCE: &str = "daemon PATH";
+
+/// The `claude` a resume will spawn, and where it came from.
+#[derive(Debug, PartialEq, Eq)]
+struct ResolvedClaude {
+    /// argv[0] of the pane command: an absolute path, or bare `claude` when
+    /// only the daemon's PATH is left to find it.
+    binary: String,
+    /// The login shell's PATH, sent as the new pane's PATH so a
+    /// version-manager shim's interpreter resolves as it would in a pane.
+    /// `None` when no probe ran.
+    path_env: Option<String>,
+    /// How it was found — named in diagnostics.
+    source: &'static str,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ResolveError {
+    /// `$MTYX_CLAUDE_BIN` does not point at an executable file.
+    NotExecutable(String),
+    /// Every login-shell probe ran and none had a `claude` on its PATH.
+    NotFound,
+}
+
+/// Resolve `claude` per the module docs: explicit override, then the login
+/// shell `shell` non-interactively, then interactively, then — only when
+/// the shell cannot be asked at all — the daemon's own PATH.
+fn resolve_claude(
+    shell: &str,
+    override_path: Option<&Path>,
+) -> Result<ResolvedClaude, ResolveError> {
+    if let Some(path) = override_path {
+        if !mux_core::platform::is_executable_file(path) {
+            return Err(ResolveError::NotExecutable(path.display().to_string()));
+        }
+        // The explicit binary still gets the login shell's PATH when one
+        // can be had, so its interpreter and tools resolve as in a pane.
+        return Ok(ResolvedClaude {
+            binary: path.display().to_string(),
+            path_env: login_shell_path(shell, &["-l", "-c"], LOGIN_PROBE_TIMEOUT),
+            source: CLAUDE_BIN_ENV,
+        });
+    }
+
+    let probes: [(&[&str], &'static str, Duration); 2] = [
+        (&["-l", "-c"], "$SHELL -lc", LOGIN_PROBE_TIMEOUT),
+        (&["-i", "-l", "-c"], "$SHELL -ilc", INTERACTIVE_LOGIN_PROBE_TIMEOUT),
+    ];
+    for (args, source, timeout) in probes {
+        let Some(path_env) = login_shell_path(shell, args, timeout) else {
+            // The shell could not be asked: no wiser than before #198, so
+            // hand the daemon a bare `claude` and let the spawn/exit
+            // diagnostics report what becomes of it.
+            return Ok(ResolvedClaude {
+                binary: "claude".to_string(),
+                path_env: None,
+                source: DAEMON_PATH_SOURCE,
+            });
+        };
+        if let Some(binary) = find_on_path(&path_env, "claude") {
+            return Ok(ResolvedClaude {
+                binary: binary.display().to_string(),
+                path_env: Some(path_env),
+                source,
+            });
+        }
+    }
+    Err(ResolveError::NotFound)
+}
+
+/// Ask the user's shell — run with `args` and the fixed
+/// [`PATH_PROBE_SCRIPT`] — for its PATH. `None` when the shell cannot be
+/// run, does not finish within `timeout`, or printed no `PATH=` after the
+/// marker; the caller treats that as "could not ask".
+fn login_shell_path(shell: &str, args: &[&str], timeout: Duration) -> Option<String> {
+    let stdout = run_bounded(Command::new(shell).args(args).arg(PATH_PROBE_SCRIPT), timeout)?;
+    parse_probe_path(&stdout)
+}
+
+/// The `PATH=` line printed after [`PATH_PROBE_MARKER`], if any.
+fn parse_probe_path(stdout: &str) -> Option<String> {
+    let after_marker = stdout.rsplit_once(PATH_PROBE_MARKER)?.1;
+    after_marker
+        .lines()
+        .filter_map(|line| line.trim_end().strip_prefix("PATH="))
+        .map(str::to_string)
+        .find(|path| !path.is_empty())
+}
+
+/// First executable `dir/name` across a colon-separated `PATH`.
+fn find_on_path(path: &str, name: &str) -> Option<PathBuf> {
+    std::env::split_paths(path)
+        .map(|dir| dir.join(name))
+        .find(|candidate| mux_core::platform::is_executable_file(candidate))
+}
+
+/// Run `command` with stdin closed and stderr discarded, and return what it
+/// wrote to stdout; it is killed at `timeout`, and whatever arrived by then
+/// is still returned. `None` only when the command could not be spawned.
+fn run_bounded(command: &mut Command, timeout: Duration) -> Option<String> {
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut child = command.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let drained = Arc::new(AtomicBool::new(false));
+    {
+        let captured = Arc::clone(&captured);
+        let drained = Arc::clone(&drained);
+        std::thread::spawn(move || {
+            let mut reader = stdout;
+            let mut chunk = [0u8; 4096];
+            loop {
+                match reader.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => captured.lock().unwrap().extend_from_slice(&chunk[..n]),
+                }
+            }
+            drained.store(true, Ordering::Release);
+        });
+    }
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Err(_) => {
+                let _ = child.kill();
+                break;
+            }
+            Ok(None) => {}
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = child.wait();
+    // A profile that backgrounded a daemon (`foo &` in .zshrc) left it
+    // holding the pipe: wait briefly for EOF, then take what arrived.
+    let drain_deadline = Instant::now() + Duration::from_millis(250);
+    while !drained.load(Ordering::Acquire) && Instant::now() < drain_deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let bytes = captured.lock().unwrap().clone();
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+struct ResumeOptions {
+    /// How long the fresh pane is watched for an immediate exit; zero
+    /// disables the watch.
+    grace: Duration,
+    poll: Duration,
+}
+
+impl ResumeOptions {
+    fn from_env() -> Self {
+        let grace = std::env::var(RESUME_GRACE_ENV)
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .map_or(DEFAULT_RESUME_GRACE, Duration::from_millis);
+        Self { grace, poll: RESUME_POLL_INTERVAL }
+    }
+}
+
 fn run_resume(session_id: Option<&str>) -> i32 {
     let records = load_sessions();
     let Some(session_id) = session_id else {
@@ -352,23 +604,136 @@ fn run_resume(session_id: Option<&str>) -> i32 {
         return 1;
     }
 
-    let mut new_tab_params = json!({
-        "command": ["claude", "--resume", &record.session_id]
-    });
+    let shell = mux_core::platform::default_shell();
+    let override_path = std::env::var_os(CLAUDE_BIN_ENV).filter(|value| !value.is_empty());
+    let claude = match resolve_claude(&shell, override_path.as_deref().map(Path::new)) {
+        Ok(claude) => claude,
+        Err(ResolveError::NotExecutable(path)) => {
+            eprintln!(
+                "mtyx: cannot resume session {}: {CLAUDE_BIN_ENV}={path} is not an executable file; point it at the claude binary or unset it",
+                record.session_id
+            );
+            return 1;
+        }
+        Err(ResolveError::NotFound) => {
+            eprintln!(
+                "mtyx: cannot resume session {}: claude is not on the login shell's PATH (probed {shell} -lc and {shell} -ilc); install Claude Code, or set {CLAUDE_BIN_ENV}=/absolute/path/to/claude",
+                record.session_id
+            );
+            return 1;
+        }
+    };
+
+    match resume(record, &claude, &ResumeOptions::from_env()) {
+        Ok(surface) => {
+            println!("{surface}");
+            0
+        }
+        Err(message) => {
+            eprintln!("mtyx: {message}");
+            1
+        }
+    }
+}
+
+/// Spawn `<claude> --resume <session>` in a new pane in the recorded cwd,
+/// confirm it took, and return the surface id — or an account of why it did
+/// not. Nothing here types into a shell: the pane is an argv spawn (SEC-05).
+fn resume(
+    record: &SessionRecord,
+    claude: &ResolvedClaude,
+    options: &ResumeOptions,
+) -> Result<u64, String> {
+    let origin =
+        format!("claude --resume {} ({} via {})", record.session_id, claude.binary, claude.source);
+    let mut new_tab_params = json!({ "command": [&claude.binary, "--resume", &record.session_id] });
     if let Some(cwd) = &record.cwd {
         new_tab_params["cwd"] = json!(cwd);
     }
-    let Some(data) = send_request("new-tab", new_tab_params) else {
-        eprintln!("mtyx: failed to create a pane (is a session running?)");
-        return 1;
+    if let Some(path) = &claude.path_env {
+        new_tab_params["env"] = json!({ "PATH": path });
+    }
+    let data = request("new-tab", new_tab_params).map_err(|failure| match failure {
+        RequestFailure::Unreachable(_) => {
+            format!("failed to create a pane for {origin}: {failure} (is a session running?)")
+        }
+        RequestFailure::Daemon(_) => format!("the daemon could not start {origin}: {failure}"),
+    })?;
+    let Some(surface) = data.as_ref().and_then(|data| data.get("surface").and_then(Value::as_u64))
+    else {
+        return Err(format!("new-tab for {origin} returned no surface id"));
     };
-    let Some(surface) = data.get("surface").and_then(Value::as_u64) else {
-        eprintln!("mtyx: new-tab did not return a surface id");
-        return 1;
-    };
+    watch_pane(surface, &origin, options)?;
+    Ok(surface)
+}
 
-    println!("{surface}");
-    0
+/// Watch the fresh pane for `options.grace` (no watch at all for zero).
+/// `read-screen` answering `unknown surface` means the daemon already
+/// reaped it — the child exited inside the window. Any other failure is not
+/// evidence of an exit and ends the watch with the success intact.
+///
+/// The screen is read along the way so a failure can quote what `claude`
+/// printed, but that is best-effort: the daemon drops a surface the moment
+/// its child's output ends, so a `claude` that prints and exits at once is
+/// usually gone before any read lands (the error then says no output was
+/// captured rather than inventing a cause).
+fn watch_pane(surface: u64, origin: &str, options: &ResumeOptions) -> Result<(), String> {
+    if options.grace.is_zero() {
+        return Ok(());
+    }
+    let start = Instant::now();
+    let mut last_output = String::new();
+    loop {
+        match request("read-screen", json!({ "surface": surface })) {
+            Ok(Some(data)) => {
+                if let Some(text) =
+                    data.get("text").and_then(Value::as_str).filter(|text| !text.trim().is_empty())
+                {
+                    last_output = text.to_string();
+                }
+            }
+            Ok(None) => {}
+            Err(RequestFailure::Daemon(error)) if error.starts_with("unknown surface") => {
+                let mut message = format!(
+                    "{origin}: pane {surface} was closed {} ms after spawn — claude exited instead of starting a session",
+                    start.elapsed().as_millis()
+                );
+                match last_output_tail(&last_output) {
+                    Some(tail) => {
+                        message.push_str(". Last output:\n");
+                        message.push_str(&tail);
+                    }
+                    None => message.push_str(" (no output was captured)."),
+                }
+                return Err(message);
+            }
+            Err(_) => return Ok(()),
+        }
+        if start.elapsed() >= options.grace {
+            return Ok(());
+        }
+        std::thread::sleep(options.poll);
+    }
+}
+
+/// The last few non-blank, indented screen lines for an error message, or
+/// `None` when the screen held nothing.
+fn last_output_tail(screen: &str) -> Option<String> {
+    const KEEP: usize = 4;
+    const MAX_LINE: usize = 200;
+    let mut lines: Vec<&str> =
+        screen.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+    let surplus = lines.len().saturating_sub(KEEP);
+    lines.drain(..surplus);
+    if lines.is_empty() {
+        return None;
+    }
+    Some(
+        lines
+            .into_iter()
+            .map(|line| format!("  │ {}\n", line.chars().take(MAX_LINE).collect::<String>()))
+            .collect(),
+    )
 }
 
 // ---------- install-hooks ----------
@@ -910,5 +1275,428 @@ mod tests {
         assert!(!is_valid_session_id("id; rm -rf /"));
         assert!(!is_valid_session_id("id\necho pwned"));
         assert!(!is_valid_session_id("$(whoami)"));
+    }
+
+    // ---- issue #198: resolving `claude` like the login shell, and the
+    // ---- resume diagnostics. The shell and daemon below are fakes: no
+    // ---- test depends on a real `claude`, on the host's login shell, or
+    // ---- on a running daemon.
+
+    /// A temp dir removed on drop.
+    #[cfg(unix)]
+    struct TempDir(PathBuf);
+
+    #[cfg(unix)]
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let path = temp_state_dir(name);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    fn executable(path: &Path, contents: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, contents).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// A stand-in for the user's shell. Its PATH is `login_dir` (plus
+    /// /usr/bin and /bin for `env`) — `interactive_dir` in front of that
+    /// when invoked with `-i`, standing in for rc files only interactive
+    /// shells read — and never the host's, so a `claude` installed on the
+    /// machine running the tests cannot leak into a probe. `-c` scripts run
+    /// under /bin/sh, like every real login shell would.
+    #[cfg(unix)]
+    fn fake_shell(name: &str, login_dir: Option<&Path>, interactive_dir: Option<&Path>) -> TempDir {
+        const NO_SUCH_DIR: &str = "/nonexistent-mtyx-claude-dir";
+        let dir = TempDir::new(name);
+        let login =
+            login_dir.map_or_else(|| NO_SUCH_DIR.to_string(), |dir| dir.display().to_string());
+        let interactive = interactive_dir
+            .map_or_else(|| NO_SUCH_DIR.to_string(), |dir| dir.display().to_string());
+        let script = format!(
+            "#!/bin/sh\nfor arg in \"$@\"; do [ \"$arg\" = \"-i\" ] && interactive=1; done\nPATH=\"{login}:/usr/bin:/bin\"\n[ \"$interactive\" = 1 ] && PATH=\"{interactive}:$PATH\"\nexport PATH\nwhile [ $# -gt 0 ]; do\n[ \"$1\" = \"-c\" ] && exec /bin/sh -c \"$2\"\nshift\ndone\nexit 2\n"
+        );
+        executable(&dir.path().join("shell"), &script);
+        dir
+    }
+
+    /// A stand-in daemon on a unix socket: one request per connection, each
+    /// answered by `answer` from a background thread until the guard drops.
+    /// Point `$MTYX_MUX_SOCKET` at [`FakeDaemon::socket`] (under `ENV_LOCK`).
+    #[cfg(unix)]
+    struct FakeDaemon {
+        /// Held, not read: the socket must stay bound until drop.
+        _listener: std::os::unix::net::UnixListener,
+        dir: PathBuf,
+        socket: PathBuf,
+        stop: Arc<AtomicBool>,
+    }
+
+    #[cfg(unix)]
+    fn fake_daemon(
+        answer: impl Fn(&str, &Value) -> Result<Value, String> + Send + 'static,
+    ) -> FakeDaemon {
+        use std::os::unix::net::UnixListener;
+        let dir = temp_state_dir("daemon");
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("daemon.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let thread_listener = listener.try_clone().unwrap();
+        std::thread::spawn(move || {
+            while !thread_stop.load(Ordering::Acquire) {
+                let stream = match thread_listener.accept() {
+                    Ok((stream, _)) => stream,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_err() {
+                    continue;
+                }
+                let request: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+                let id = request.get("id").cloned().unwrap_or(Value::Null);
+                let reply = match request.get("cmd").and_then(Value::as_str) {
+                    Some(cmd) => match answer(cmd, &request) {
+                        Ok(data) => json!({ "id": id, "ok": true, "data": data }),
+                        Err(error) => json!({ "id": id, "ok": false, "error": error }),
+                    },
+                    None => json!({ "id": id, "ok": false, "error": "bad request" }),
+                };
+                let _ = reader.into_inner().write_all(format!("{reply}\n").as_bytes());
+            }
+        });
+        FakeDaemon { _listener: listener, dir, socket, stop }
+    }
+
+    #[cfg(unix)]
+    impl Drop for FakeDaemon {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn resume_record() -> SessionRecord {
+        SessionRecord {
+            session_id: "sess-198".to_string(),
+            cwd: Some("/tmp".to_string()),
+            last_event: Some("Stop".to_string()),
+            updated_at_ms: 0,
+        }
+    }
+
+    fn resolved_via_login_shell() -> ResolvedClaude {
+        ResolvedClaude {
+            binary: "/opt/login/bin/claude".to_string(),
+            path_env: Some("/opt/login/bin:/usr/bin".to_string()),
+            source: "$SHELL -lc",
+        }
+    }
+
+    /// A watch short enough to keep the suite quick.
+    fn fast_resume_options() -> ResumeOptions {
+        ResumeOptions { grace: Duration::from_millis(120), poll: Duration::from_millis(20) }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_claude_uses_an_executable_mtyx_claude_bin_override() {
+        let dir = TempDir::new("override");
+        executable(&dir.path().join("claude"), "#!/bin/sh\nexit 0\n");
+
+        let claude =
+            resolve_claude("/nonexistent/shell", Some(&dir.path().join("claude"))).unwrap();
+
+        assert_eq!(claude.binary, dir.path().join("claude").display().to_string());
+        assert_eq!(claude.source, "MTYX_CLAUDE_BIN");
+        assert_eq!(claude.path_env, None, "a shell that cannot run leaves the daemon's PATH alone");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_claude_rejects_an_override_that_is_not_an_executable_file() {
+        let dir = TempDir::new("override-bad");
+        std::fs::write(dir.path().join("claude"), "#!/bin/sh\n").unwrap();
+        let not_executable = dir.path().join("claude");
+        let missing = dir.path().join("missing");
+
+        assert_eq!(
+            resolve_claude("/bin/sh", Some(&not_executable)),
+            Err(ResolveError::NotExecutable(not_executable.display().to_string()))
+        );
+        assert_eq!(
+            resolve_claude("/bin/sh", Some(&missing)),
+            Err(ResolveError::NotExecutable(missing.display().to_string()))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_claude_finds_claude_on_the_login_shell_path() {
+        let login = TempDir::new("login-bin");
+        executable(&login.path().join("claude"), "#!/bin/sh\nexit 0\n");
+        std::fs::write(login.path().join("claude.txt"), "not executable\n").unwrap();
+        let shell = fake_shell("login-shell", Some(login.path()), None);
+
+        let claude =
+            resolve_claude(&shell.path().join("shell").display().to_string(), None).unwrap();
+
+        assert_eq!(claude.binary, login.path().join("claude").display().to_string());
+        assert_eq!(
+            claude.source, "$SHELL -lc",
+            "the first probe found it; the interactive one never ran"
+        );
+        let path_env = claude.path_env.unwrap();
+        assert!(path_env.starts_with(&login.path().display().to_string()), "{path_env}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_claude_falls_back_to_the_interactive_login_shell() {
+        // Version-manager init often lives only in .zshrc/.bashrc, which
+        // `-lc` never reads: the interactive probe has to find it.
+        let rc = TempDir::new("rc-bin");
+        executable(&rc.path().join("claude"), "#!/bin/sh\nexit 0\n");
+        let shell = fake_shell("rc-shell", None, Some(rc.path()));
+
+        let claude =
+            resolve_claude(&shell.path().join("shell").display().to_string(), None).unwrap();
+
+        assert_eq!(claude.binary, rc.path().join("claude").display().to_string());
+        assert_eq!(claude.source, "$SHELL -ilc");
+        assert!(claude.path_env.unwrap().starts_with(&rc.path().display().to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_claude_reports_not_found_when_no_login_path_has_claude() {
+        let shell = fake_shell("empty-shell", None, None);
+        assert_eq!(
+            resolve_claude(&shell.path().join("shell").display().to_string(), None),
+            Err(ResolveError::NotFound)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_claude_leaves_a_bare_claude_to_the_daemon_when_the_shell_cannot_run() {
+        assert_eq!(
+            resolve_claude("/nonexistent/shell", None).unwrap(),
+            ResolvedClaude { binary: "claude".to_string(), path_env: None, source: "daemon PATH" }
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn login_shell_probe_gives_up_on_a_shell_that_hangs() {
+        let dir = TempDir::new("hanging-shell");
+        executable(&dir.path().join("shell"), "#!/bin/sh\nexec sleep 30\n");
+
+        let started = Instant::now();
+        let path = login_shell_path(
+            &dir.path().join("shell").display().to_string(),
+            &["-l", "-c"],
+            Duration::from_millis(300),
+        );
+
+        assert_eq!(path, None);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the probe must give up at its timeout, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn parse_probe_path_takes_the_path_after_the_marker_and_skips_profile_noise() {
+        let stdout = "Welcome!\nPATH=/not/the/one\n__MTYX_CLAUDE_PATH__\nHOME=/home/u\nPATH=/a/bin:/usr/bin\nSHELL=/bin/zsh\n";
+        assert_eq!(parse_probe_path(stdout).as_deref(), Some("/a/bin:/usr/bin"));
+        assert_eq!(
+            parse_probe_path("__MTYX_CLAUDE_PATH__\nHOME=/home/u\n"),
+            None,
+            "no PATH line is no answer"
+        );
+        assert_eq!(parse_probe_path("PATH=/a/bin\n"), None, "no marker: the script never ran");
+        assert_eq!(
+            parse_probe_path("__MTYX_CLAUDE_PATH__\nPATH=\n"),
+            None,
+            "an empty PATH is no answer"
+        );
+    }
+
+    #[test]
+    fn last_output_tail_keeps_the_last_few_non_blank_lines() {
+        let screen = "line 1   \n\n   line 2   \nline 3\nline 4\nline 5\n   \n";
+        assert_eq!(
+            last_output_tail(screen).unwrap(),
+            "  │ line 2\n  │ line 3\n  │ line 4\n  │ line 5\n",
+            "only the last KEEP lines, trimmed, blanks dropped"
+        );
+        assert_eq!(last_output_tail("   \n\n"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resume_spawns_the_resolved_claude_with_the_login_path_and_returns_the_surface() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let new_tab_params = Arc::new(Mutex::new(None::<Value>));
+        let seen = Arc::clone(&new_tab_params);
+        let daemon = fake_daemon(move |cmd, params| match cmd {
+            "new-tab" => {
+                *seen.lock().unwrap() = Some(params.clone());
+                Ok(json!({ "surface": 7 }))
+            }
+            "read-screen" => Ok(json!({ "text": "Claude Code v2  resuming sess-198" })),
+            other => Err(format!("unexpected command {other}")),
+        });
+        std::env::set_var("MTYX_MUX_SOCKET", &daemon.socket);
+
+        let surface =
+            resume(&resume_record(), &resolved_via_login_shell(), &fast_resume_options()).unwrap();
+
+        std::env::remove_var("MTYX_MUX_SOCKET");
+        assert_eq!(surface, 7);
+        let params = new_tab_params.lock().unwrap().clone().unwrap();
+        assert_eq!(params["command"], json!(["/opt/login/bin/claude", "--resume", "sess-198"]));
+        assert_eq!(params["cwd"], json!("/tmp"));
+        assert_eq!(
+            params["env"]["PATH"],
+            json!("/opt/login/bin:/usr/bin"),
+            "the login shell's PATH must travel with the spawn"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resume_reports_a_pane_whose_claude_exits_inside_the_grace_window() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let screens = std::sync::atomic::AtomicUsize::new(0);
+        let daemon = fake_daemon(move |cmd, _| match cmd {
+            "new-tab" => Ok(json!({ "surface": 7 })),
+            "read-screen" if screens.fetch_add(1, Ordering::SeqCst) == 0 => Ok(json!({
+                "text": "\n   Error: No conversation found with session ID sess-198.\n\n"
+            })),
+            "read-screen" => Err("unknown surface 7".to_string()),
+            other => Err(format!("unexpected command {other}")),
+        });
+        std::env::set_var("MTYX_MUX_SOCKET", &daemon.socket);
+
+        let message = resume(&resume_record(), &resolved_via_login_shell(), &fast_resume_options())
+            .unwrap_err();
+
+        std::env::remove_var("MTYX_MUX_SOCKET");
+        assert!(message.contains("pane 7 was closed"), "{message}");
+        assert!(message.contains("claude exited instead of starting a session"), "{message}");
+        assert!(
+            message.contains("(/opt/login/bin/claude via $SHELL -lc)"),
+            "the diagnostic must name the binary it ran and how it was found: {message}"
+        );
+        assert!(
+            message.ends_with("  │ Error: No conversation found with session ID sess-198.\n"),
+            "the pane's last output must be quoted: {message}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resume_says_so_when_the_exited_pane_left_no_output() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let daemon = fake_daemon(|cmd, _| match cmd {
+            "new-tab" => Ok(json!({ "surface": 7 })),
+            _ => Err("unknown surface 7".to_string()),
+        });
+        std::env::set_var("MTYX_MUX_SOCKET", &daemon.socket);
+
+        let message = resume(&resume_record(), &resolved_via_login_shell(), &fast_resume_options())
+            .unwrap_err();
+
+        std::env::remove_var("MTYX_MUX_SOCKET");
+        assert!(message.ends_with(" (no output was captured)."), "{message}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resume_reports_the_daemon_error_when_the_spawn_fails() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let daemon = fake_daemon(|_, _| {
+            Err("spawning pty child: claude --resume sess-198: No such file or directory (os error 2)".to_string())
+        });
+        std::env::set_var("MTYX_MUX_SOCKET", &daemon.socket);
+        let claude =
+            ResolvedClaude { binary: "claude".to_string(), path_env: None, source: "daemon PATH" };
+
+        let message = resume(&resume_record(), &claude, &fast_resume_options()).unwrap_err();
+
+        std::env::remove_var("MTYX_MUX_SOCKET");
+        assert!(
+            message.starts_with("the daemon could not start claude --resume sess-198 (claude via daemon PATH): spawning pty child:"),
+            "{message}"
+        );
+        assert!(
+            message.ends_with("No such file or directory (os error 2)"),
+            "the daemon's own cause must survive: {message}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resume_reports_an_unreachable_daemon() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        std::env::set_var("MTYX_MUX_SOCKET", temp_state_dir("no-daemon").join("missing.sock"));
+        let claude =
+            ResolvedClaude { binary: "claude".to_string(), path_env: None, source: "daemon PATH" };
+
+        let message = resume(&resume_record(), &claude, &fast_resume_options()).unwrap_err();
+
+        std::env::remove_var("MTYX_MUX_SOCKET");
+        assert!(
+            message.starts_with("failed to create a pane for claude --resume sess-198"),
+            "{message}"
+        );
+        assert!(message.contains("no mtyx daemon answered at"), "{message}");
+        assert!(message.ends_with("(is a session running?)"), "{message}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resume_watch_ignores_failures_that_are_not_an_exit() {
+        // `read-screen` failing for a reason other than a reaped surface is
+        // no evidence of an exit: the resume stays a success.
+        let _guard = ENV_LOCK.lock().unwrap();
+        let daemon = fake_daemon(|cmd, _| match cmd {
+            "new-tab" => Ok(json!({ "surface": 9 })),
+            _ => Err("not a pty surface".to_string()),
+        });
+        std::env::set_var("MTYX_MUX_SOCKET", &daemon.socket);
+
+        let surface =
+            resume(&resume_record(), &resolved_via_login_shell(), &fast_resume_options()).unwrap();
+
+        std::env::remove_var("MTYX_MUX_SOCKET");
+        assert_eq!(surface, 9);
     }
 }
