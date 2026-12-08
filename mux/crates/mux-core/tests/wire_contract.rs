@@ -934,21 +934,29 @@ fn mux_with_dead_pane(prefix: &str, marker: &str) -> WireServer {
     )
 }
 
-/// Poll until the seeded surface's direct child is no longer alive (the
-/// zombie-aware `process::is_alive` probe).
-#[cfg(target_os = "linux")]
-fn wait_for_dead_child(server: &WireServer, surface: u64) -> bool {
+/// Respawn a dead pane, tolerating the transient `pane_alive` refusal:
+/// the test-side pid probe can see the zombie in /proc before the
+/// daemon's reaper thread has reaped it (`child_exited` flips only at
+/// `wait()`-return), so the gate may briefly and CORRECTLY refuse on a
+/// loaded runner. Retry until the product's own authority accepts —
+/// up to 10 s, like every other liveness wait in this suite.
+fn wait_for_respawn_ok(server: &WireServer, pane: u64, id: u64) -> serde_json::Value {
     wait_for(
         || {
-            let pid = server.mux.surface(surface).and_then(|s| s.child_pid());
-            match pid {
-                Some(pid) if !mux_core::process::is_alive(pid) => Some(()),
-                _ => None,
+            let r = rpc(&server.sock, json!({"id": id, "cmd": "respawn", "pane": pane}));
+            if r["ok"].as_bool() == Some(true) {
+                return Some(r);
             }
+            assert_eq!(
+                r["code"].as_str(),
+                Some("pane_alive"),
+                "respawn failed with an unexpected error: {r}"
+            );
+            None
         },
         Duration::from_secs(10),
     )
-    .is_some()
+    .expect("respawn of the dead pane must succeed within 10s")
 }
 
 /// Issue #214 AC1/AC4/AC5: respawning a dead pane re-runs its recorded
@@ -960,12 +968,7 @@ fn respawn_dead_pane_reruns_recorded_command_in_place() {
     let server = mux_with_dead_pane("wire-respawn-in-place", "RESPAWN_MARK");
     let old = server.surface;
     let pane = first_pane(&server.sock);
-    assert!(
-        wait_for_dead_child(&server, old),
-        "the seeded child must exit while the pane persists"
-    );
-
-    let respawn = rpc(&server.sock, json!({"id": 80, "cmd": "respawn", "pane": pane}));
+    let respawn = wait_for_respawn_ok(&server, pane, 80);
     assert_envelope(&respawn, 80);
     let new = respawn["data"]["surface"].as_u64().expect("respawn must return a surface id");
     assert_ne!(new, old, "respawn must spawn a fresh surface: {respawn}");
@@ -1042,12 +1045,7 @@ fn respawn_dead_pane_keeps_agent_name_and_resets_state() {
         "hook registration preserves the pre-existing state: {register}"
     );
 
-    assert!(
-        wait_for_dead_child(&server, old),
-        "the seeded child must exit while the pane persists"
-    );
-
-    let respawn = rpc(&server.sock, json!({"id": 92, "cmd": "respawn", "pane": pane}));
+    let respawn = wait_for_respawn_ok(&server, pane, 92);
     assert_envelope(&respawn, 92);
     let new = respawn["data"]["surface"].as_u64().unwrap();
     assert_ne!(new, old);
