@@ -11,7 +11,7 @@
 //!
 //! 2. **`--machine <label>` routing** — the global flag makes a control
 //!    verb run against the *remote* host's mux server instead of the local
-//!    one, with no TUI. The transport is `ssh -o BatchMode=yes <host> mtyx
+//!    one, with no TUI. The transport is `ssh -o BatchMode=yes -- <host> mtyx
 //!    <verb> …`: a mux verb needs a mux server to run it, and the remote
 //!    mtyx (headless or attended) owns exactly that. (`mtyx ssh <host>`
 //!    boots `mtyxd-remote` for *PTY bytes* — see `ssh_bootstrap` and
@@ -161,24 +161,42 @@ pub struct RemoteOutcome {
     pub stderr: String,
 }
 
-/// The real transport: `ssh -o BatchMode=yes <target> mtyx <argv…>`.
+/// The real transport: `ssh -o BatchMode=yes -- <target> mtyx <argv…>`.
 /// `BatchMode=yes` keeps a missing key from hanging on a password prompt.
 pub struct SshRunner;
 
+/// The [`SshRunner`] invocation, built but not run. Split out of
+/// [`RemoteRunner::run`] so a test can assert the argv shape — in
+/// particular that `--` precedes the target — without spawning ssh.
+///
+/// The target is validated before anything else (issue #194, the call
+/// site the SEC-04 sweep in PR #193 missed): it comes from
+/// `machines.json`, a plain file that `machine add` polices but anything
+/// able to write the config dir can edit, and ssh parses a leading-`-`
+/// entry (`-oProxyCommand=…`) as an option — running the injected
+/// command locally. `--` ends ssh's option parsing before the target so
+/// the check and the invocation each suffice on their own.
+///
+/// The remote command is a single argv vector handed to ssh after the
+/// `mtyx` program name — no shell string interpolation of caller data.
+/// ssh (not a shell) performs any remote-word splitting, and `mtyx` argv
+/// arrives intact.
+fn ssh_command(target: &str, argv: &[String]) -> anyhow::Result<Command> {
+    mux_core::remote_pty::validate_remote_host(target)?;
+    let mut cmd = Command::new("ssh");
+    cmd.args(["-o", "BatchMode=yes", "--"])
+        .arg(target)
+        .arg("mtyx")
+        .args(argv)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::piped());
+    Ok(cmd)
+}
+
 impl RemoteRunner for SshRunner {
     fn run(&self, target: &str, argv: &[String]) -> anyhow::Result<RemoteOutcome> {
-        // The remote command is a single argv vector handed to ssh after
-        // the `mtyx` program name — no shell string interpolation of
-        // caller data. ssh (not a shell) performs any remote-word
-        // splitting, and `mtyx` argv arrives intact.
-        let status = Command::new("ssh")
-            .args(["-o", "BatchMode=yes"])
-            .arg(target)
-            .arg("mtyx")
-            .args(argv)
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::piped())
+        let status = ssh_command(target, argv)?
             .output()
             .map_err(|e| anyhow::anyhow!("failed to invoke ssh for {target}: {e}"))?;
         Ok(RemoteOutcome {
@@ -208,6 +226,15 @@ pub fn run_remote<F>(
 where
     F: FnMut(Duration),
 {
+    // A target ssh would parse as an option is a bad input, not a
+    // transport failure: reject it up front with the validator's message
+    // rather than retrying it `RECONNECT_ATTEMPTS` times and reporting it
+    // as "giving up" afterwards. (`SshRunner::run` validates again at the
+    // call site, so a direct user of the runner is covered regardless.)
+    if let Err(e) = mux_core::remote_pty::validate_remote_host(target) {
+        let _ = writeln!(stderr, "mtyx: {e}");
+        return 1;
+    }
     let mut attempt = 0;
     loop {
         let outcome = match runner.run(target, argv) {
@@ -622,6 +649,73 @@ mod tests {
         assert!(!err.contains("socket"), "must not be a socket error: {err:?}");
         assert!(!err.contains("connect"), "must not be a connect error: {err:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- issue #194: option injection through a hand-edited registry ---
+
+    /// `machines.json` is a plain file, so `SshRunner` — not just
+    /// `machine add` — has to refuse a target ssh would parse as an
+    /// option. Validation runs before the command is even built, so ssh
+    /// is never spawned for one: the error is the validator's, not the
+    /// "failed to invoke ssh" wrapper a spawn error would produce.
+    #[test]
+    fn ssh_runner_rejects_a_leading_dash_target_before_spawning_ssh() {
+        for target in ["-oProxyCommand=evil", "--help", "-"] {
+            let err = SshRunner
+                .run(target, &["list-workspaces".to_string()])
+                .err()
+                .expect("a leading-dash target must be rejected");
+            let msg = err.to_string();
+            assert!(msg.contains("invalid remote host"), "got {msg:?}");
+            assert!(msg.contains(target), "got {msg:?}");
+            assert!(!msg.contains("failed to invoke ssh"), "got {msg:?}");
+        }
+    }
+
+    /// The hardened invocation shape: `--` ends ssh's option parsing
+    /// right before the target, so a leading-`-` target could only ever
+    /// be a hostname ssh fails to resolve, never an option it honours.
+    /// Legitimate targets keep their argv otherwise unchanged.
+    #[test]
+    fn ssh_argv_ends_option_parsing_before_the_target() {
+        for target in ["user@box", "dev-box.internal", "box:2222"] {
+            let argv = ["list-workspaces".to_string()];
+            let cmd = ssh_command(target, &argv).unwrap();
+            assert_eq!(cmd.get_program().to_str(), Some("ssh"));
+            let args: Vec<String> =
+                cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+            assert_eq!(
+                args,
+                ["-o", "BatchMode=yes", "--", target, "mtyx", "list-workspaces"],
+                "argv for {target}"
+            );
+        }
+    }
+
+    /// Validation is not a transport failure: a leading-dash target fails
+    /// once, with the validator's message, and never reaches the runner —
+    /// so it neither burns the reconnect backoff nor gets reported as
+    /// "giving up" after attempts that never happened.
+    #[test]
+    fn run_remote_rejects_a_leading_dash_target_without_retrying() {
+        // An empty outcome queue: a runner call panics in `FakeRunner`
+        // (and is asserted against below) — none is expected.
+        let runner = FakeRunner::new(vec![]);
+        let mut slept = Vec::new();
+        let mut err = Vec::new();
+        let code = run_remote(
+            &runner,
+            "-oProxyCommand=evil",
+            &["list-workspaces".to_string()],
+            |d| slept.push(d),
+            &mut err,
+        );
+        assert_eq!(code, 1);
+        assert!(runner.calls.borrow().is_empty(), "the runner must never be called");
+        assert!(slept.is_empty(), "no backoff for a bad input");
+        let msg = String::from_utf8(err).unwrap();
+        assert!(msg.contains("invalid remote host \"-oProxyCommand=evil\""), "got {msg:?}");
+        assert!(!msg.contains("attempts"), "got {msg:?}");
     }
 
     /// The routing wrapper resolves before it dispatches: an unknown
