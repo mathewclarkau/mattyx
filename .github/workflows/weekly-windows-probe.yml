@@ -1,0 +1,169 @@
+name: Weekly Windows Probe
+
+# Issue #223: windows-latest runner-image drift broke every PR build for
+# ~10 days (2026-11-27 → Dec 07) while all non-windows legs stayed green;
+# the breakage was only discovered when PR #218 failed (issue #219, fixed
+# by pinning windows-2022 in #220). This probe runs ONLY the windows leg
+# against main every week so the same class of drift is caught by an
+# alarm, not by the next PR.
+
+on:
+  schedule:
+    # Monday 02:00 UTC.
+    - cron: "0 2 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+# A manually-triggered re-run must not stack on a scheduled run.
+concurrency:
+  group: weekly-windows-probe
+  cancel-in-progress: false
+
+jobs:
+  # The probe follows whatever runner pr-build.yml pins for the windows
+  # leg, so lifting the pin moves the probe with it (issue #223
+  # acceptance: "if the pin is ever lifted, the probe covers the
+  # un-pinned runner too"). runs-on cannot read a step output, so the
+  # pin is resolved in this tiny job first.
+  resolve-runner:
+    runs-on: ubuntu-latest
+    outputs:
+      runner: ${{ steps.pin.outputs.runner }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+          sparse-checkout: .github/workflows/pr-build.yml
+          sparse-checkout-cone: false
+      - name: Read the windows runner pin from pr-build.yml
+        id: pin
+        run: |
+          # The matrix include item is `- os: <runner>` followed (within
+          # the same item) by `zig_os: windows`. Print the os captured
+          # when the windows zig_os line is reached.
+          RUNNER=$(awk '/- os:/{os=$3} /zig_os: windows/{print os; exit}' .github/workflows/pr-build.yml)
+          if [ -z "$RUNNER" ]; then
+            echo "::warning::no windows matrix entry found in pr-build.yml; falling back to windows-2022"
+            RUNNER=windows-2022
+          fi
+          echo "windows leg runs on: $RUNNER"
+          echo "runner=$RUNNER" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: resolve-runner
+    runs-on: ${{ needs.resolve-runner.outputs.runner }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+          submodules: recursive
+
+      - name: Point bindgen at LLVM (Windows)
+        # Same as pr-build.yml's Windows leg — see the comment there for
+        # why LIBCLANG_PATH is the documented override (issue #219).
+        run: |
+          if [ -d "/c/Program Files/LLVM/bin" ]; then
+            echo "LIBCLANG_PATH=C:\\Program Files\\LLVM\\bin" >> "$GITHUB_ENV"
+          else
+            echo "::warning::C:\\Program Files\\LLVM\\bin not found; relying on libclang-sys PATH probing"
+          fi
+
+      - name: Bootstrap (fetch zig 0.15.2)
+        env:
+          MTYX_GHOSTTY_VT_ZIG_CPU: baseline
+        run: |
+          ./scripts/bootstrap.sh
+          echo "ZIG=$GITHUB_WORKSPACE/.tools/zig-x86_64-windows-0.15.2/zig.exe" >> "$GITHUB_ENV"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@f08ac54821369508305fcb9e0121ec6e30ae9ada # 1.97.0
+
+      - name: Cargo check (mux-tui)
+        working-directory: mux
+        run: cargo +1.97 check -p mux-tui
+
+      - name: Cargo test (mux-tui)
+        working-directory: mux
+        env:
+          TMPDIR: /tmp
+        run: cargo +1.97 test -p mux-tui
+
+      - name: Cargo test (mux-core)
+        working-directory: mux
+        env:
+          TMPDIR: /tmp
+        run: cargo +1.97 test -p mux-core
+
+      - name: Windows parity tests (streaming diagnostics)
+        working-directory: mux
+        run: cargo +1.97 test -p mux-tui --test windows_parity -- --nocapture --test-threads=1
+
+  # Alarm / resolution. One open tracking issue at a time, keyed by the
+  # "[windows-drift-probe]" title prefix: failure comments on it (or
+  # creates it); a green run after a failure comments the resolution and
+  # closes it.
+  notify:
+    needs: [resolve-runner, build]
+    if: always()
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ISSUE_TITLE: "[windows-drift-probe] windows leg failing on main"
+    steps:
+      - name: Find (or note the absence of) the open tracking issue
+        id: tracking
+        run: |
+          NUM=$(gh issue list --repo "$GITHUB_REPOSITORY" \
+            --search "\"$ISSUE_TITLE\" in:title state:open" \
+            --json number --jq '.[0].number // empty')
+          echo "num=$NUM" >> "$GITHUB_OUTPUT"
+
+      - name: File the alarm (failure path)
+        if: needs.build.result == 'failure'
+        run: |
+          RUN_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          SIG=$(gh run view "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --log-failed 2>/dev/null \
+            | grep -iE 'error|STL1000|panicked|LNK[0-9]{4}|fatal' | head -30 || true)
+          [ -n "$SIG" ] || SIG="(no failed-step log lines captured — check the run page)"
+          BODY=$(mktemp)
+          {
+            echo "Weekly windows probe FAILED against main."
+            echo ""
+            echo "- Run: $RUN_URL"
+            echo "- Runner: ${{ needs.resolve-runner.outputs.runner }}"
+            echo "- Time: $(date -u '+%Y-%m-%d %H:%M UTC')"
+            echo ""
+            echo "<details><summary>Drift signature (failed-step log, filtered)</summary>"
+            echo ""
+            echo '```'
+            echo "$SIG"
+            echo '```'
+            echo ""
+            echo "</details>"
+          } > "$BODY"
+          NUM="${{ steps.tracking.outputs.num }}"
+          if [ -n "$NUM" ]; then
+            gh issue comment "$NUM" --repo "$GITHUB_REPOSITORY" --body-file "$BODY"
+            echo "commented on existing tracking issue #$NUM"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" \
+              --title "$ISSUE_TITLE" --body-file "$BODY"
+            echo "opened a new tracking issue"
+          fi
+
+      - name: Close the alarm (resolution path)
+        if: needs.build.result == 'success' && steps.tracking.outputs.num != ''
+        run: |
+          NUM="${{ steps.tracking.outputs.num }}"
+          RUN_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          gh issue comment "$NUM" --repo "$GITHUB_REPOSITORY" \
+            --body "Weekly windows probe PASSED against main ($(date -u '+%Y-%m-%d %H:%M UTC'), run $RUN_URL) — resolving."
+          gh issue close "$NUM" --repo "$GITHUB_REPOSITORY" \
+            --reason completed
+          echo "closed tracking issue #$NUM"
