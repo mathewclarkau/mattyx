@@ -2134,6 +2134,12 @@ fn handle_command(
             },
             "session": mux.session_name(),
             "pid": std::process::id(),
+            // Issue #195: events the broadcaster dropped for stalled
+            // subscribers since daemon start (additive reply key, no
+            // protocol bump). Non-zero means some subscriber's bounded
+            // queue overflowed; each such subscriber is also told on its
+            // own stream (see `Mux::emit`).
+            "dropped_events": mux.dropped_events(),
         })),
         Command::Ping => Ok(json!({
             "ok": true,
