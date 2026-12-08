@@ -47,13 +47,14 @@ Append-only. Do not rewrite prior rows when re-syncing.
 | 2026-07 (initial) | Vendor `mux/` + `daemon/remote/` | `adc48877acd03a000da1660006713ac9f81ed611` | — | — | — | Original Linux-port anchor |
 | 2026-07-23 | Classification + batch 1 PATH fix (#29) | Classified against `7652d3b1cf24b86188d8d04efe60dd6d317b39d1`; integrated `d19f59aa2` | 1 | 14 | 13 | Full table in `UPSTREAM.md`. `mux/` still at anchor + port commits; `daemon/remote/` = anchor + PATH cherry-pick |
 | 2026-12-07 | Batch 2 control verbs (#213) | Ported `f452ddbd5` | 2 | 14 | 12 | Adapted to mattyx naming; additive, PROTOCOL_VERSION stays 8 |
+| 2026-12-08 | Batch 3 ssh PTY input loss (#216) | Ported `c914b23a2` | 3 | 14 | 11 | Go daemon cherry-pick-adapt + Rust client port; CLI reconnect-filter hunks skipped |
 
 **Current code anchors**
 
 | Tree | Base vendor SHA | Plus |
 |------|-----------------|------|
-| `mux/` | `adc48877a` | Linux-port commits only (hooks, sessions CLI, etc.) + port of upstream `f452ddbd5` (#213) |
-| `daemon/remote/` | `adc48877a` | Cherry-pick `d19f59aa2` (remote PTY PATH) |
+| `mux/` | `adc48877a` | Linux-port commits only (hooks, sessions CLI, etc.) + ports of upstream `f452ddbd5` (#213) and `c914b23a2` (`remote_pty.rs` client half, #216) |
+| `daemon/remote/` | `adc48877a` | Cherry-pick `d19f59aa2` (remote PTY PATH) + port of `c914b23a2` (#216) |
 | `ghostty/` submodule | `a78fe53ef` | `patches/*.patch` via bootstrap |
 
 ## Re-sync cadence

@@ -115,7 +115,7 @@ upstream HEAD `7652d3b1c`. Full tally at classification time:
 | `a19223059` | pluggable sidebar | **skip** | Large feature |
 | `a1c5295dd` | plugin manager from git | **skip** | Depends on sidebar plugins |
 | `d675f0a0e` | rebrand mux → cmux-tui | **skip** | We already renamed independently |
-| `c914b23a2` | ssh PTY input loss / reorder fix | **defer** | High value; large patch, needs dedicated batch |
+| `c914b23a2` | ssh PTY input loss / reorder fix | **integrate** | Batch 3 (issue #216) — Go daemon cherry-pick-adapt + Rust client port; CLI reconnect-filter hunks skipped |
 | `f38b30371` | light-theme-aware chrome | **defer** | Nice-to-have TUI polish |
 | `97872bc79` | windows-gnu CI + remove mux/target | **skip** | Windows CI; we never commit target |
 | `2eeac82c6` | resize-pane remote tmux mirror | **skip** | Mostly Swift; Go relay hunks optional later |
@@ -129,6 +129,8 @@ upstream HEAD `7652d3b1c`. Full tally at classification time:
 **Tally (2026-07-23):** integrated **1** · skipped **14** · deferred **13**.
 
 **Tally (2026-12-07):** integrated **2** · skipped **14** · deferred **12**.
+
+**Tally (2026-12-08):** integrated **3** · skipped **14** · deferred **11**.
 
 ## Integration log
 
@@ -145,3 +147,11 @@ upstream HEAD `7652d3b1c`. Full tally at classification time:
 - **Adapted:** upstream's `Mux`/`Surface`/`server` hunks were ported onto mattyx's file layout and naming (`mtyx`, `mux_core::VERSION` rather than `CARGO_PKG_VERSION`, `MTYX_MUX_CONFIG`). `PROTOCOL_VERSION` was **not** bumped: the change is additive, so `identify` instead advertises the `reload-config`, `window-title` and `scroll-changed` capability keys (precedent: #92, #176, #211). `reload-config` is safe mid-session and is pinned by `reload_config_emits_reload_and_keeps_panes_and_agents_mid_session`.
 - **Skipped / deferred:** upstream delivers `scroll-changed` on per-surface attach streams via `spawn_attach_notification_stream`, which does not exist in mattyx — the event is `subscribe`-stream only (the remote TUI subscribes anyway). Upstream's `send-keys` chord path also calls `scroll_to_bottom`; mattyx has no such command, so that hunk was skipped.
 - **`mux/` code anchor:** unchanged at `adc48877a` (+ our port commits, including this one).
+
+### Batch 3 — `re-sync(upstream @ c914b23a2)` (issue #216)
+
+- **Integrated:** `c914b23a2` — ssh PTY input loss during pane reorder. `daemon/remote/` takes the Go hunks as a cherry-pick-adapt: `writeInputChunk` no longer discards input that `writeInput` already accepted when the chunk's attachment was superseded or detached before it reached the PTY (accepted bytes belong to the persistent session — tmux semantics), plus optional sequenced, cumulatively acknowledged input (`pty.input.seq_ack` capability, `input_seq_ack` on `pty.attach`, `seq` on `pty.write`, `pty_input_seq_gap`, coalesced `pty.input_ack`). `mux-core/src/remote_pty.rs` ports the client half: one `hello` per connection gates the opt-in (an older daemon stays in legacy mode), writes are numbered and split at 256 KiB, a full remote input queue is backpressure (wait for the drain, retry the same seq, bounded) instead of a failed write, and a reported sequence gap resynchronises to the daemon's sequence.
+- **Adapted:** upstream's Swift `RemotePTYBridgeInputFlow` is a notification-based window over a dedicated socket; mattyx's `RemotePtyWriter` issues id'd `pty.write` requests under the surface's stream lock, so the pause/resume window became a bounded wait-and-retry, and `pty.error`-closes-the-session became a synchronous `pty_input_seq_gap` response the client resyncs on.
+- **Skipped / deferred:** the CLI `SSHPTYAttachReconnectInputFilter` deadline/fuzz hunks — mattyx has no CLI reconnect probe filter; all Swift/Xcode files.
+- **`daemon/remote/` code anchor:** anchor + PATH cherry-pick + port of `c914b23a2`.
+- **`mux/` code anchor:** unchanged at `adc48877a` (+ our port commits, including the `remote_pty.rs` half of this one).
