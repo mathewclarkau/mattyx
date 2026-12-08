@@ -24,8 +24,10 @@ The client (`mtyx <verb>`) resolves the daemon socket in this order:
 
 ```json
 {"id":1,"cmd":"identify"}
-{"id":1,"ok":true,"data":{"app":"mtyx","version":"...","protocol":8,"capabilities":{"input-ack":true,"osc7501":true,"reload-config":true,"window-title":true,"scroll-changed":true,"respawn":true},"session":"main","pid":12345}}
+{"id":1,"ok":true,"data":{"app":"mtyx","version":"...","protocol":8,"capabilities":{"input-ack":true,"osc7501":true,"reload-config":true,"window-title":true,"scroll-changed":true,"respawn":true},"session":"main","pid":12345,"dropped_events":0}}
 ```
+
+Since issue #195 the reply also carries `dropped_events` (additive reply key; `protocol` stays 8): the number of events the daemon's broadcaster has dropped for stalled subscribers since it started, across every subscriber it has had. Each subscriber's queue is bounded (4096 events) and a full queue drops rather than blocks the emitter, so a client that stops reading its `subscribe` stream loses the surplus; `dropped_events` is the operator-visible total — `0` means nothing has overflowed, and it never decreases. The affected stream is told too: see [Events](#events).
 
 ## Reply Envelope
 
@@ -377,6 +379,8 @@ Live subscribed event lines are flat objects keyed by `"event"`:
 ```
 
 `surface-resized` reports the final clamped cell size and is emitted only when the surface size actually changes. `notification` is a durable record (issue #92) — see below; the same shape is used for subscribe-time replay and live delivery, so a client has one parse path. Since issue #213, `config-reload-requested`, `window-title-requested` and `scroll-changed` are subscribe-stream-only events: `config-reload-requested` is emitted by `reload-config`, `window-title-requested` by `set-window-title`/`clear-window-title` (an empty `title` clears), and `scroll-changed` whenever a PTY surface's viewport position changes (`offset` is the scrollbar row offset, `at_bottom` is true when pinned to the live bottom).
+
+**Slow subscribers (issue #195).** Each `subscribe` stream has a bounded queue (4096 events). A client that stops reading long enough overflows it; the daemon never blocks the emitter on a slow client, so the surplus is dropped for that stream only — other subscribers are unaffected. The loss is not silent: once the stream drains enough for one more event, the daemon delivers a one-shot `status` event first, `subscriber queue overflow: N events dropped; state may be stale, re-sync (list-workspaces)`, where `N` counts only what was dropped since that stream was last told. A client that tracks state (tree, titles, agent state) should treat this message as a re-sync trigger; the mux-wide total is in `identify`'s `dropped_events`.
 
 ## Durable Notifications and notify-ack
 

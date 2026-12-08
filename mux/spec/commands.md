@@ -103,8 +103,10 @@ Params: none.
 Result:
 
 ```text
-object{app:"mtyx",version:string,protocol:uint32,capabilities:object{input-ack:bool,osc7501:bool,reload-config:bool,window-title:bool,scroll-changed:bool,respawn:bool},session:string,pid:uint32}
+object{app:"mtyx",version:string,protocol:uint32,capabilities:object{input-ack:bool,osc7501:bool,reload-config:bool,window-title:bool,scroll-changed:bool,respawn:bool},session:string,pid:uint32,dropped_events:uint64}
 ```
+
+`dropped_events` (issue #195, additive): events the broadcaster has dropped for stalled subscribers since daemon start, across every subscriber it has had. `0` means no subscriber's bounded queue has overflowed; it never decreases. Each affected `subscribe` stream is also told with a one-shot `status` event — see `events.md`.
 
 Errors:
 
@@ -126,7 +128,7 @@ Example:
 
 ```json
 {"id":1,"cmd":"identify"}
-{"id":1,"ok":true,"data":{"app":"mtyx","version":"0.1.0","protocol":8,"capabilities":{"input-ack":true,"osc7501":true,"reload-config":true,"window-title":true,"scroll-changed":true,"respawn":true},"session":"main","pid":12345}}
+{"id":1,"ok":true,"data":{"app":"mtyx","version":"0.1.0","protocol":8,"capabilities":{"input-ack":true,"osc7501":true,"reload-config":true,"window-title":true,"scroll-changed":true,"respawn":true},"session":"main","pid":12345,"dropped_events":0}}
 ```
 
 ### ping

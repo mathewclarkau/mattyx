@@ -18,6 +18,8 @@ The socket writes each response or event as one complete JSON line. Lines are no
 
 For a single subscription, events are delivered in the order the mux broadcasts them. The server does not create a total order across unrelated producer threads beyond the order in which events enter the mux broadcaster.
 
+That order has one documented gap. Each subscription is backed by a bounded queue (4096 events) and the broadcaster never blocks on a slow subscriber: a client that stops reading its stream long enough overflows the queue, and the surplus is dropped for that stream only (other subscribers are unaffected). Since issue #195 the drop is not silent: the first time the stream has room again, the server queues a one-shot `status` event (`{"event":"status","message":"subscriber queue overflow: N events dropped; ..."}`, where `N` counts only what was dropped since that stream was last told) ahead of the next broadcast event, so a client learns of the gap before anything that came after it. A client that tracks state should re-sync (e.g. `list-workspaces`) on that message. The mux-wide drop total since daemon start is the `dropped_events` field of the `identify` reply (`commands.md`).
+
 `subscribe` registers the event receiver before the command response is written. A client must not treat the `subscribe` response as an event-stream barrier.
 
 `subscribe` does not send an initial tree snapshot. Clients that need the current tree must call `list-workspaces`, then subscribe, then reconcile any events that arrive between the two operations according to application needs.

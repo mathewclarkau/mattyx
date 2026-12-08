@@ -78,6 +78,99 @@ pub enum MuxEvent {
     },
 }
 
+/// A subscriber's running count of the [`MuxEvent`]s [`Mux::emit`] could not
+/// queue for it (issue #195). The queue stays bounded — a full queue still
+/// drops the event rather than block the emitter (issue #95) — but the loss
+/// is no longer silent: it is counted here, summed into [`Mux::dropped_events`]
+/// (the `identify` reply's `dropped_events`), and the subscriber itself is
+/// told with a one-shot [`MuxEvent::Status`] as soon as it drains.
+#[derive(Clone, Debug, Default)]
+pub struct DropCounter(Arc<AtomicU64>);
+
+impl DropCounter {
+    /// Events dropped for this subscriber since it subscribed (never reset).
+    pub fn get(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// One subscribed frontend: its bounded sender plus what [`Mux::emit`] could
+/// not deliver to it (issue #195). Guarded by `Mux::subscribers`.
+struct Subscriber {
+    tx: SyncSender<MuxEvent>,
+    /// Lifetime drop count, shared with the subscriber's [`DropCounter`].
+    dropped: Arc<AtomicU64>,
+    /// Drops recorded since the subscriber was last told — the number the
+    /// next warning carries. Non-zero means a warning is still owed.
+    unreported: u64,
+    /// The current stall has been logged (to stderr) and no event has been
+    /// delivered since: one log line per stall, however long it runs or
+    /// however many times a one-slot recovery is immediately refilled.
+    stalled: bool,
+}
+
+/// What one [`Mux::emit`] did for one [`Subscriber`].
+enum Delivery {
+    /// Queued (after any warning the subscriber was owed).
+    Queued,
+    /// Queue full: counted as a drop. The subscriber is kept (issue #95).
+    Dropped,
+    /// Receiver gone: the subscriber is removed.
+    Gone,
+}
+
+impl Subscriber {
+    fn deliver(&mut self, event: &MuxEvent) -> Delivery {
+        // A subscriber that overflowed is told at the first send with room
+        // to spare: the warning could not be queued when the drop happened,
+        // because the queue was full by definition. It goes ahead of this
+        // event, so the subscriber learns of the gap before anything that
+        // came after it.
+        if self.unreported > 0 {
+            match self.tx.try_send(MuxEvent::Status(self.warning())) {
+                Ok(()) => self.unreported = 0,
+                // Still full: the warning stays owed and this event is
+                // counted below like any other drop.
+                Err(TrySendError::Full(_)) => {}
+                Err(TrySendError::Disconnected(_)) => return Delivery::Gone,
+            }
+        }
+        match self.tx.try_send(event.clone()) {
+            Ok(()) => {
+                // Told and receiving again: the next drop is a new stall.
+                if self.unreported == 0 {
+                    self.stalled = false;
+                }
+                Delivery::Queued
+            }
+            Err(TrySendError::Full(_)) => {
+                let total = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+                self.unreported += 1;
+                if !self.stalled {
+                    self.stalled = true;
+                    // A stalled subscriber only hears about this once it
+                    // drains; stderr is where a headless daemon shows it now.
+                    eprintln!(
+                        "mtyx: subscriber queue full ({SUBSCRIBER_QUEUE_CAPACITY} events pending); \
+                         dropping events for a stalled subscriber ({total} dropped so far)"
+                    );
+                }
+                Delivery::Dropped
+            }
+            Err(TrySendError::Disconnected(_)) => Delivery::Gone,
+        }
+    }
+
+    /// The one-shot warning a drained subscriber receives ahead of the next
+    /// event (see [`Subscriber::deliver`]).
+    fn warning(&self) -> String {
+        format!(
+            "subscriber queue overflow: {} events dropped; state may be stale, re-sync (list-workspaces)",
+            self.unreported
+        )
+    }
+}
+
 /// One surviving worktree child of a workspace close (issue #100): a
 /// workspace whose panes live under a worktree the closed workspace's
 /// panes created/own (see [`Mux::worktree_children`]).
@@ -175,7 +268,11 @@ fn screen_shows_shell_prompt(text: &str) -> bool {
 /// The multiplexer. Shared by frontends and the control socket server.
 pub struct Mux {
     state: Mutex<State>,
-    subscribers: Mutex<Vec<SyncSender<MuxEvent>>>,
+    subscribers: Mutex<Vec<Subscriber>>,
+    /// Issue #195: lifetime drop counts of subscribers since removed
+    /// (receiver disconnected), folded in so [`Mux::dropped_events`] never
+    /// goes backwards. Live subscribers' counts stay in their `Subscriber`.
+    retired_dropped: AtomicU64,
     next_id: AtomicU64,
     next_active_at: AtomicU64,
     surface_options: Mutex<SurfaceOptions>,
@@ -257,6 +354,7 @@ impl Mux {
                 surfaces: HashMap::new(),
             }),
             subscribers: Mutex::new(Vec::new()),
+            retired_dropped: AtomicU64::new(0),
             next_id: AtomicU64::new(1),
             next_active_at: AtomicU64::new(1),
             surface_options: Mutex::new(surface_options),
@@ -324,17 +422,51 @@ impl Mux {
     }
 
     pub fn subscribe(&self) -> Receiver<MuxEvent> {
+        self.subscribe_counted().0
+    }
+
+    /// [`Self::subscribe`], plus a [`DropCounter`] the subscriber can read
+    /// to see what [`Self::emit`] could not queue for it (issue #195).
+    pub fn subscribe_counted(&self) -> (Receiver<MuxEvent>, DropCounter) {
         let (tx, rx) = sync_channel(SUBSCRIBER_QUEUE_CAPACITY);
-        self.subscribers.lock().unwrap().push(tx);
-        rx
+        let dropped = Arc::new(AtomicU64::new(0));
+        self.subscribers.lock().unwrap().push(Subscriber {
+            tx,
+            dropped: dropped.clone(),
+            unreported: 0,
+            stalled: false,
+        });
+        (rx, DropCounter(dropped))
+    }
+
+    /// Issue #195: events [`Self::emit`] has dropped for every subscriber
+    /// this mux has ever had — live ones plus the counts of those that
+    /// disconnected since (so the total is monotonic). `0` means no
+    /// subscriber has ever overflowed. Surfaced as `dropped_events` in the
+    /// control socket's `identify` reply.
+    pub fn dropped_events(&self) -> u64 {
+        self.subscribers
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|sub| sub.dropped.load(Ordering::Relaxed))
+            .sum::<u64>()
+            + self.retired_dropped.load(Ordering::Relaxed)
     }
 
     pub fn emit(&self, event: MuxEvent) {
         let mut subs = self.subscribers.lock().unwrap();
-        subs.retain(|tx| match tx.try_send(event.clone()) {
-            Ok(()) => true,
-            Err(TrySendError::Full(_)) => true,
-            Err(TrySendError::Disconnected(_)) => false,
+        // Bounded and non-blocking by design (issue #95): a full queue drops
+        // the event for that subscriber only; a disconnected one is removed.
+        // Issue #195: the drop is counted and the subscriber told — see
+        // `Subscriber::deliver`.
+        subs.retain_mut(|sub| match sub.deliver(&event) {
+            Delivery::Queued | Delivery::Dropped => true,
+            Delivery::Gone => {
+                self.retired_dropped
+                    .fetch_add(sub.dropped.load(Ordering::Relaxed), Ordering::Relaxed);
+                false
+            }
         });
     }
 
@@ -5570,6 +5702,192 @@ mod tests {
         assert_eq!(pane2, pane1);
         assert_eq!(screen2, screen1);
         assert_eq!(ws2, ws1);
+    }
+
+    /// Everything currently queued for `rx`, in arrival order.
+    fn drain(rx: &Receiver<MuxEvent>) -> Vec<MuxEvent> {
+        rx.try_iter().collect()
+    }
+
+    /// Overflow `rx`'s bounded queue by `surplus` events, keeping `keeper`
+    /// drained throughout (a subscriber that keeps up loses nothing).
+    fn overflow(mux: &Mux, surplus: usize, keeper: &Receiver<MuxEvent>) {
+        for i in 0..(SUBSCRIBER_QUEUE_CAPACITY + surplus) {
+            mux.emit(MuxEvent::Status(format!("ev-{i}")));
+            drop(drain(keeper));
+        }
+    }
+
+    fn assert_is_warning(event: &MuxEvent, dropped: usize) {
+        let MuxEvent::Status(message) = event else {
+            panic!("expected the drop warning, got {event:?}")
+        };
+        assert!(
+            message.contains(&format!("{dropped} events dropped")),
+            "warning must carry the drop count: {message}"
+        );
+    }
+
+    /// Issue #195 AC1/AC2: a subscriber that overflows its bounded queue
+    /// loses the surplus — the bound is deliberate (issue #95) — and that
+    /// loss is counted, per subscriber and mux-wide, instead of passing
+    /// silently.
+    #[test]
+    fn subscriber_overflow_drops_are_counted_not_silent() {
+        let mux = test_mux();
+        let (slow_rx, slow_drops) = mux.subscribe_counted();
+        let (fast_rx, fast_drops) = mux.subscribe_counted();
+        assert_eq!(mux.dropped_events(), 0);
+
+        overflow(&mux, 32, &fast_rx);
+
+        assert_eq!(
+            slow_drops.get(),
+            32,
+            "exactly the surplus is dropped for the stalled subscriber"
+        );
+        assert_eq!(fast_drops.get(), 0, "a subscriber that keeps up loses nothing");
+        assert_eq!(mux.dropped_events(), 32, "the mux-wide total sums live subscribers");
+        assert_eq!(
+            drain(&slow_rx).len(),
+            SUBSCRIBER_QUEUE_CAPACITY,
+            "the bound is unchanged: CAPACITY queued, the surplus dropped"
+        );
+    }
+
+    /// Issue #195 AC3: once a stalled subscriber drains, the very next
+    /// delivery tells it what it missed — ahead of that event, so it knows
+    /// of the gap before anything that came after it. One warning per stall;
+    /// a subscriber that kept up never sees one.
+    #[test]
+    fn drained_subscriber_is_told_what_it_missed() {
+        let mux = test_mux();
+        let (slow_rx, slow_drops) = mux.subscribe_counted();
+        let (fast_rx, _) = mux.subscribe_counted();
+        overflow(&mux, 32, &fast_rx);
+        drop(drain(&slow_rx));
+
+        mux.emit(MuxEvent::TreeChanged);
+        let told = drain(&slow_rx);
+        assert_eq!(told.len(), 2, "warning, then the event: {told:?}");
+        assert_is_warning(&told[0], 32);
+        assert!(matches!(told[1], MuxEvent::TreeChanged), "{:?}", told[1]);
+
+        // Only the subscriber that lost events is told.
+        let fast = drain(&fast_rx);
+        assert_eq!(fast.len(), 1, "a subscriber that kept up gets just the event: {fast:?}");
+        assert!(matches!(fast[0], MuxEvent::TreeChanged));
+
+        // One-shot: subsequent deliveries carry no second warning, and
+        // telling the subscriber is not itself counted as a drop.
+        mux.emit(MuxEvent::Empty);
+        assert!(matches!(drain(&slow_rx).as_slice(), [MuxEvent::Empty]));
+        assert_eq!(slow_drops.get(), 32);
+    }
+
+    /// Issue #195: a second stall is a new warning, carrying only what was
+    /// dropped since the subscriber was last told; the counter stays
+    /// cumulative.
+    #[test]
+    fn second_stall_warns_again_with_only_the_new_drops() {
+        let mux = test_mux();
+        let (rx, drops) = mux.subscribe_counted();
+        for round in 0..2 {
+            for i in 0..(SUBSCRIBER_QUEUE_CAPACITY + 8) {
+                mux.emit(MuxEvent::Status(format!("r{round}-{i}")));
+            }
+            drop(drain(&rx));
+            mux.emit(MuxEvent::Empty);
+            let told = drain(&rx);
+            assert_eq!(told.len(), 2, "round {round}: {told:?}");
+            assert_is_warning(&told[0], 8);
+            assert!(matches!(told[1], MuxEvent::Empty));
+        }
+        assert_eq!(drops.get(), 16, "cumulative across stalls");
+        assert_eq!(mux.dropped_events(), 16);
+    }
+
+    /// Issue #195: the warning outranks the event it precedes. With exactly
+    /// one slot free, the warning gets through and the event is counted as
+    /// dropped — the subscriber must learn of the gap before anything past
+    /// it.
+    #[test]
+    fn warning_outranks_the_event_when_one_slot_is_free() {
+        let mux = test_mux();
+        let (rx, drops) = mux.subscribe_counted();
+        let (keeper, _) = mux.subscribe_counted();
+        overflow(&mux, 32, &keeper);
+        drop(rx.try_recv()); // exactly one slot free
+
+        mux.emit(MuxEvent::TreeChanged);
+        let queued = drain(&rx);
+        assert_eq!(queued.len(), SUBSCRIBER_QUEUE_CAPACITY, "the 4095 left, plus the warning");
+        assert_is_warning(queued.last().unwrap(), 32);
+        assert!(rx.try_recv().is_err(), "the event lost the slot to the warning");
+        assert_eq!(drops.get(), 33, "the displaced event is counted");
+    }
+
+    /// Issue #195: a still-full queue defers the warning and counts the
+    /// event — nothing about the stall is lost or invented.
+    #[test]
+    fn still_full_subscriber_keeps_the_warning_owed() {
+        let mux = test_mux();
+        let (rx, drops) = mux.subscribe_counted();
+        let (keeper, _) = mux.subscribe_counted();
+        overflow(&mux, 32, &keeper);
+        mux.emit(MuxEvent::TreeChanged);
+        assert_eq!(drops.get(), 33, "no room: the event is dropped, the warning stays owed");
+        assert!(drain(&rx).iter().all(|event| !matches!(event, MuxEvent::TreeChanged)));
+
+        drop(drain(&rx));
+        mux.emit(MuxEvent::Empty);
+        let told = drain(&rx);
+        assert_eq!(told.len(), 2, "{:?}", told);
+        assert_is_warning(&told[0], 33);
+        assert!(matches!(told[1], MuxEvent::Empty));
+    }
+
+    /// Issue #195 AC4: dropping a receiver still unsubscribes it on the next
+    /// emit (the `retain` disconnected arm, unchanged), and a removed
+    /// subscriber's drops stay in the mux-wide total instead of vanishing
+    /// with it.
+    #[test]
+    fn disconnected_subscriber_is_removed_and_its_drops_are_kept() {
+        let mux = test_mux();
+        let (rx, rx_drops) = mux.subscribe_counted();
+        let (gone, gone_drops) = mux.subscribe_counted();
+        let (keeper, _) = mux.subscribe_counted();
+        overflow(&mux, 32, &keeper);
+        assert_eq!(mux.dropped_events(), 64, "both stalled subscribers overflowed");
+
+        drop(gone);
+        mux.emit(MuxEvent::TreeChanged);
+        assert_eq!(
+            mux.dropped_events(),
+            65,
+            "gone's 32 are folded in on removal; rx, still full, dropped one more"
+        );
+        assert_eq!(
+            gone_drops.get(),
+            32,
+            "a disconnected subscriber's handle keeps its final count"
+        );
+
+        drop(rx);
+        mux.emit(MuxEvent::TreeChanged);
+        assert_eq!(rx_drops.get(), 33);
+        assert_eq!(
+            mux.dropped_events(),
+            65,
+            "rx's 33 are folded in too: the total never moves backwards"
+        );
+
+        // A fresh subscriber starts clean and the total is unaffected.
+        let (fresh, fresh_drops) = mux.subscribe_counted();
+        mux.emit(MuxEvent::Empty);
+        assert!(matches!(fresh.try_recv(), Ok(MuxEvent::Empty)));
+        assert_eq!(fresh_drops.get(), 0);
+        assert_eq!(mux.dropped_events(), 65);
     }
 
     #[test]

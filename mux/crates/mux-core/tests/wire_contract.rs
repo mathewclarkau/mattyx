@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use mux_core::platform::transport;
-use mux_core::{Mux, PipeTransport, SurfaceOptions};
+use mux_core::{Mux, MuxEvent, PipeTransport, SurfaceOptions, SUBSCRIBER_QUEUE_CAPACITY};
 use serde_json::{json, Value};
 
 fn wait_for<T>(mut f: impl FnMut() -> Option<T>, timeout: Duration) -> Option<T> {
@@ -167,6 +167,12 @@ fn identify_envelope_and_data_shape() {
     assert!(
         capabilities["respawn"].is_boolean(),
         "capabilities.respawn must be a bool (issue #214): {capabilities}"
+    );
+    // Issue #195 additive reply key (no protocol bump, no capability: the
+    // stalled stream is told with the existing `status` event).
+    assert!(
+        data["dropped_events"].is_u64(),
+        "dropped_events must be a non-negative integer (issue #195): {data}"
     );
 }
 
@@ -1151,4 +1157,95 @@ fn respawn_refuses_live_pane_without_force() {
         unknown["error"].as_str().unwrap_or("").contains("unknown pane"),
         "error names the pane: {unknown}"
     );
+}
+
+fn identify_dropped_events(sock: &Path, id: u64) -> u64 {
+    let resp = rpc(sock, json!({"id": id, "cmd": "identify"}));
+    assert_envelope(&resp, id);
+    resp["data"]["dropped_events"].as_u64().expect("identify.dropped_events must be a u64")
+}
+
+/// Issue #195 AC2: a subscriber-queue overflow is visible on the wire. The
+/// counter is mux-wide and monotonic — a stalled subscriber that has since
+/// disconnected still counts — and reads `0` on a daemon where nothing has
+/// overflowed.
+#[test]
+fn identify_reports_dropped_events_even_after_the_subscriber_is_gone() {
+    let server = mux_with_workspace("wire-dropped-events");
+    let sock = &server.sock;
+    assert_eq!(identify_dropped_events(sock, 1), 0, "nothing overflowed yet");
+
+    // A subscriber that never reads: the surplus is dropped, counted.
+    let (stalled, stalled_drops) = server.mux.subscribe_counted();
+    for i in 0..(SUBSCRIBER_QUEUE_CAPACITY + 32) {
+        server.mux.emit(MuxEvent::Status(format!("wire-drop-{i}")));
+    }
+    assert_eq!(stalled_drops.get(), 32);
+    assert_eq!(identify_dropped_events(sock, 2), 32, "identify surfaces the drop count");
+
+    drop(stalled);
+    server.mux.emit(MuxEvent::TreeChanged);
+    assert_eq!(
+        identify_dropped_events(sock, 3),
+        32,
+        "a disconnected subscriber's drops are not forgotten"
+    );
+}
+
+/// Issue #195 AC3 over the wire: a `subscribe` stream whose client stops
+/// reading is the stalled frontend from the issue. Once it reads again, the
+/// stream itself is told what it missed — the existing `status` event, with
+/// exactly `{event,message}` — so a client that tracks state knows to
+/// re-sync. Exact counts are not asserted: how many lines the kernel socket
+/// buffer absorbs before the forwarder blocks is not ours to pin.
+#[test]
+fn stalled_subscribe_stream_is_told_what_it_missed() {
+    let server = mux_with_workspace("wire-stalled-subscriber");
+    let sock = &server.sock;
+    let mut events = subscribe_events(sock, 5);
+
+    // Fill the socket buffer, then the forwarder's queue, until the mux
+    // records drops for this stream.
+    let mut emitted = 0usize;
+    for _ in 0..64 {
+        for _ in 0..512 {
+            server.mux.emit(MuxEvent::Status(format!("wire-stall-{emitted}")));
+            emitted += 1;
+        }
+        if identify_dropped_events(sock, 6) > 0 {
+            break;
+        }
+    }
+    let dropped = identify_dropped_events(sock, 7);
+    assert!(dropped > 0, "stream never overflowed after {emitted} events");
+
+    // Read again, nudging the mux so the owed warning gets its slot.
+    let mut read = 0usize;
+    let mut until_nudge = 512usize;
+    let warning = loop {
+        let mut line = String::new();
+        let n = events.read_line(&mut line).expect("event line must arrive");
+        assert!(n > 0, "subscribe stream closed before the drop warning");
+        let value: Value = serde_json::from_str(&line).unwrap();
+        read += 1;
+        until_nudge -= 1;
+        if until_nudge == 0 {
+            until_nudge = 512;
+            server.mux.emit(MuxEvent::Empty);
+        }
+        let is_warning = value["event"] == "status"
+            && value["message"].as_str().is_some_and(|m| m.contains("events dropped"));
+        if is_warning {
+            break value;
+        }
+        assert!(read < emitted * 2, "no drop warning after {read} lines");
+    };
+    assert_key_set(&warning, &["event", "message"]);
+    let message = warning["message"].as_str().unwrap();
+    assert!(
+        message.contains(&format!("{dropped} events dropped")),
+        "the warning carries this stream's drop count: {message}"
+    );
+    // The warning is one-shot: the total does not move while we drain.
+    assert_eq!(identify_dropped_events(sock, 8), dropped);
 }
