@@ -1135,6 +1135,22 @@ impl LineWriter {
 /// created the leaf directory (vs. finding it already present). Needed so
 /// the bind path can distinguish "a dir we just made" (safe to chmod
 /// 0700) from "someone else's pre-existing dir" (e.g. `/tmp`).
+///
+/// Issue #199: deliberately NOT symlink-aware, and safe by delegation
+/// rather than by luck. `is_dir()` follows a link, so a leaf that is a
+/// symlink to an existing directory reads as "already present" and this
+/// returns `Ok(false)` — correct: nothing was created, so the `created`
+/// flag never justifies a chmod on it. Every symlink decision is then
+/// taken by the two lstat-based gates in [`serve`]:
+/// [`check_default_runtime_dir`] resolves the *default* runtime dir on
+/// purpose (#197: a user may redirect `mtyx-<uid>` through a link they
+/// own) and refuses anything it cannot vouch for, while
+/// [`dir_owned_by_us`] keeps the explicit-`--socket` branch from chmod'ing
+/// through a link. Refusing a link here would fight the first gate and
+/// re-break #197 (`serve_binds_default_runtime_dir_symlinked_to_owned_target`).
+/// The remaining link shapes fail closed on their own: a dangling link or
+/// a non-directory at the leaf makes `create_dir_all` answer `EEXIST`,
+/// which `serve` propagates. Pinned by `create_dir_all_tracked_symlink_shapes`.
 fn create_dir_all_tracked(dir: &Path) -> std::io::Result<bool> {
     if dir.is_dir() {
         return Ok(false);
@@ -4046,6 +4062,65 @@ mod tests {
         let link_dir = base.join("link");
         std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
         assert!(!dir_owned_by_us(&link_dir), "symlinked directory must not pass ownership check");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Issue #199: the other half of that split. `create_dir_all_tracked`
+    /// follows links by design and reports honestly. A leaf that is a
+    /// link to a directory is "already present" (`Ok(false)`: nothing was
+    /// created, so no `created`-flag chmod is ever justified by it — the
+    /// lstat gates in `serve` decide what happens to it). A dangling link
+    /// or a non-directory at the leaf fails closed (`EEXIST`) instead of
+    /// being created through. A missing leaf under a symlinked ancestor is
+    /// created in the resolved directory and reported as `Ok(true)`, and
+    /// it is a real directory there — exactly what the `created` flag
+    /// promises the bind path.
+    #[cfg(unix)]
+    #[test]
+    fn create_dir_all_tracked_symlink_shapes() {
+        let base = std::env::temp_dir().join(format!("mtyx-srv-199-cdat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let real = base.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+
+        // Link to an existing directory: present, not created, still a link.
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(
+            !create_dir_all_tracked(&link).unwrap(),
+            "a link to an existing directory is present, not created"
+        );
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+
+        // Dangling link: the kernel's mkdir refuses (EEXIST) rather than
+        // creating anything at the link's target.
+        let dangling = base.join("dangling");
+        std::os::unix::fs::symlink(base.join("missing"), &dangling).unwrap();
+        let err = create_dir_all_tracked(&dangling).expect_err("a dangling link must fail closed");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(!base.join("missing").exists(), "nothing may be created through the link");
+
+        // Non-directory at the leaf: the same refusal.
+        let file = base.join("file");
+        std::fs::write(&file, b"x").unwrap();
+        assert_eq!(
+            create_dir_all_tracked(&file).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+
+        // Missing leaf under a symlinked ancestor: created in the
+        // resolved directory, and a real directory there.
+        let nested = link.join("mtyx-uid");
+        assert!(create_dir_all_tracked(&nested).unwrap(), "a missing leaf is created");
+        let meta = std::fs::symlink_metadata(&nested).unwrap();
+        assert!(meta.is_dir() && !meta.file_type().is_symlink(), "a real directory, not a link");
+        assert!(real.join("mtyx-uid").is_dir(), "created in the resolved directory");
+        assert!(
+            !create_dir_all_tracked(&nested).unwrap(),
+            "and is merely present on the second call"
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

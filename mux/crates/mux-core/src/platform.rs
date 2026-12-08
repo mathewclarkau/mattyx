@@ -1,4 +1,32 @@
 //! Platform decisions for mattyx.
+//!
+//! # Permission restriction (#86, #199)
+//!
+//! [`restrict_directory`] and [`restrict_file`] put 0700/0600 on the
+//! runtime directory, the control socket, the pid file, snapshot files and
+//! the state directory. On unix the mode lands through a descriptor opened
+//! with `O_NOFOLLOW` and `fchmod(2)` (see `restrict_permissions`), so a
+//! symlink moved under the path — before the call or while it runs — is
+//! refused by the kernel instead of followed. That replaced the pre-#199
+//! lstat-then-`chmod(path)` pair, whose window let a swapped-in link aim
+//! the chmod at its target.
+//!
+//! One residual is kept on purpose, and only for the **control socket**:
+//! a socket inode cannot be opened(2) (`ENXIO`) and the listener's own
+//! descriptor refers to the sockfs inode, not the one on disk (an `fchmod`
+//! on it succeeds and changes nothing at the path). Its mode can therefore
+//! only be set by path, exactly as before #199. Risk assessment, which is
+//! why this is accepted here and nowhere else: the swap needs write access
+//! to the socket's directory. In the default configuration that directory
+//! is owned by the daemon's user and already 0700 when the socket is bound
+//! (`server::serve` restricts it first), so only that user or root can
+//! attempt it. For an explicit `--socket` in a shared directory, anyone
+//! able to swap the socket path can already replace the socket itself and
+//! intercept every client, which dwarfs the effect here: a file owned by
+//! the daemon's user becoming 0600 (`chmod(2)` on anyone else's file fails
+//! with `EPERM`). Closing it means creating the socket 0600 at `bind(2)`
+//! time (a umask window, or `socket(2)` + `fchmod` + `bind(2)` by hand);
+//! that is a behaviour change to the listener, not a chore.
 
 use std::path::{Path, PathBuf};
 
@@ -858,18 +886,60 @@ fn push_unique(candidates: &mut Vec<PathBuf>, path: PathBuf) {
     }
 }
 
+/// Issue #86 / #199: put `mode` on the thing at `path` — 0700 for a
+/// runtime, state or snapshot directory ([`restrict_directory`]), 0600 for
+/// the socket, the pid file or a snapshot file ([`restrict_file`]) — never
+/// through a symlink, including one moved under `path` while we work.
+///
+/// Before #199 this was lstat → refuse a link → `set_permissions(path)`:
+/// a check-then-use pair, because `chmod(2)` resolves the final component
+/// itself, so a link swapped in between the two calls had its *target*
+/// chmod'ed. Now the open(2) carries `O_NOFOLLOW`: the kernel refuses a
+/// symlink at the leaf (`ELOOP`, mapped to the `InvalidInput` callers
+/// already match on) at the very instant the descriptor is opened, and the
+/// mode goes on through that descriptor (`fchmod(2)`) — there is no path
+/// left for a late swap to redirect.
+///
+/// - `O_NONBLOCK` keeps a FIFO planted at `path` from parking the daemon
+///   in open(2) (a read-only open of a FIFO with no writer blocks without
+///   it); it changes nothing for regular files and directories.
+/// - The descriptor is opened read-only, which is what a directory takes.
+///   A path whose owner bits lack `r` is refused with `EACCES` rather than
+///   raced. Nothing here ever produces such a mode (only 0700/0600 are
+///   set), so it means the owner made it so on purpose.
+/// - A bound socket is the one case that cannot go through a descriptor
+///   (`open(2)` is `ENXIO`; see the module docs). It keeps the path-based
+///   chmod — the documented residual — and is the only reason the lstat
+///   below exists: it routes the socket case, it is NOT the symlink check
+///   for everything else (open(2) + `O_NOFOLLOW` is).
+///
+/// Non-unix: a no-op, as before.
 #[cfg(unix)]
 fn restrict_permissions(path: &Path, mode: u32) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
 
-    let meta = std::fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("refusing to set permissions on symlink {}", path.display()),
-        ));
+    if std::fs::symlink_metadata(path)?.file_type().is_socket() {
+        return std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
     }
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| match e.raw_os_error() {
+            Some(libc::ELOOP) => refuse_symlink(path),
+            _ => e,
+        })?;
+    file.set_permissions(std::fs::Permissions::from_mode(mode))
+}
+
+/// The refusal every `restrict_*` gives a symlink, by kind (`InvalidInput`)
+/// and wording, whichever arm produced it.
+#[cfg(unix)]
+fn refuse_symlink(path: &Path) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!("refusing to set permissions on symlink {}", path.display()),
+    )
 }
 
 #[cfg(not(unix))]
@@ -1304,6 +1374,190 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
         let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o644, "symlink target mode must remain untouched");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Permission bits of whatever is at `path` itself (lstat), the
+    /// observation every #199 test below is built on.
+    #[cfg(unix)]
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    /// Issue #199: directories and regular files take their mode through
+    /// the `O_NOFOLLOW` descriptor (`fchmod(2)`), and a dangling link is
+    /// refused exactly like a live one — open(2) answers `ELOOP` for both,
+    /// so neither can reach the chmod. The link itself is left in place.
+    #[cfg(unix)]
+    #[test]
+    fn restrict_permissions_sets_mode_on_dirs_and_files_and_refuses_dangling_links() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = scratch_dir("restrict_modes");
+        let sub = dir.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        restrict_directory(&sub).unwrap();
+        assert_eq!(mode_of(&sub), 0o700, "directory takes 0700");
+
+        let file = dir.join("file");
+        std::fs::write(&file, b"x").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        restrict_file(&file).unwrap();
+        assert_eq!(mode_of(&file), 0o600, "file takes 0600");
+
+        let dangling = dir.join("dangling");
+        std::os::unix::fs::symlink(dir.join("missing"), &dangling).unwrap();
+        let err = restrict_file(&dangling).expect_err("a dangling link must be refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("symlink"), "refusal must name the reason: {err}");
+        assert!(
+            std::fs::symlink_metadata(&dangling).unwrap().file_type().is_symlink(),
+            "the link itself is left alone"
+        );
+        assert!(!dir.join("missing").exists(), "nothing was created through the link");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #199, the race itself. `renameat2(RENAME_EXCHANGE)` swaps two
+    /// names in one atomic syscall, which is exactly the move an attacker
+    /// with write access to the directory has: while a helper thread flips
+    /// `path` between a regular file and a link to `target`, every
+    /// `restrict_file(&path)` must land 0600 on the real file or fail —
+    /// `target`'s mode must never move. The pre-#199 lstat-then-chmod pair
+    /// lost this within a handful of iterations (lstat saw the file, the
+    /// exchange landed, chmod followed the link); `O_NOFOLLOW` has no
+    /// window to lose, so every interleaving is a correct outcome here and
+    /// the test fails only on a regression to a path-based chmod.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn restrict_file_never_follows_a_link_swapped_in_under_contention() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+        use std::sync::Arc;
+
+        // `uapi/linux/fs.h`: the flag libc leaves undefined for gnu/musl.
+        const RENAME_EXCHANGE: libc::c_int = 1 << 1;
+
+        let dir = scratch_dir("restrict_race");
+        let target = dir.join("target");
+        std::fs::write(&target, b"keep").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let path = dir.join("path");
+        std::fs::write(&path, b"real").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let spare = dir.join("spare");
+        std::os::unix::fs::symlink(&target, &spare).unwrap();
+        fn exchange(a: &Path, b: &Path) -> bool {
+            use std::os::unix::ffi::OsStrExt;
+            let a = std::ffi::CString::new(a.as_os_str().as_bytes()).unwrap();
+            let b = std::ffi::CString::new(b.as_os_str().as_bytes()).unwrap();
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_renameat2,
+                    libc::AT_FDCWD,
+                    a.as_ptr(),
+                    libc::AT_FDCWD,
+                    b.as_ptr(),
+                    RENAME_EXCHANGE,
+                )
+            };
+            rc == 0
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let swaps = Arc::new(AtomicUsize::new(0));
+        let flipper = {
+            let (path, spare) = (path.clone(), spare.clone());
+            let (stop, swaps) = (Arc::clone(&stop), Arc::clone(&swaps));
+            std::thread::spawn(move || {
+                while !stop.load(Relaxed) {
+                    if exchange(&path, &spare) {
+                        swaps.fetch_add(1, Relaxed);
+                    }
+                }
+            })
+        };
+
+        let mut applied = 0usize;
+        for _ in 0..2000 {
+            if restrict_file(&path).is_ok() {
+                applied += 1;
+            }
+            assert_eq!(mode_of(&target), 0o644, "a link swap redirected the chmod onto the target");
+        }
+        stop.store(true, Relaxed);
+        flipper.join().unwrap();
+        assert!(
+            swaps.load(Relaxed) > 0,
+            "RENAME_EXCHANGE is unsupported on this filesystem; \
+             the #199 race test needs it (tmpfs, ext4, btrfs and xfs all have it)"
+        );
+        assert!(applied > 0, "the real file must still be restrictable between swaps");
+        // The mode went on the real file, wherever the last exchange left it.
+        let real = if std::fs::symlink_metadata(&path).unwrap().file_type().is_symlink() {
+            &spare
+        } else {
+            &path
+        };
+        assert_eq!(mode_of(real), 0o600);
+        assert_eq!(std::fs::read(real).unwrap(), b"real");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #199: the one documented path-based chmod. A bound socket
+    /// cannot be opened(2), so its mode still goes on by path — and a
+    /// link is still refused before it. Pins both halves so the residual
+    /// stays exactly as narrow as the module docs say it is.
+    #[cfg(unix)]
+    #[test]
+    fn restrict_file_on_a_socket_sets_mode_by_path_but_refuses_a_link() {
+        let dir = scratch_dir("restrict_socket");
+        let sock = dir.join("s.sock");
+        let _listener = transport::listen(&sock).unwrap();
+        restrict_file(&sock).unwrap();
+        assert_eq!(mode_of(&sock), 0o600, "the socket inode takes 0600 by path");
+
+        let link = dir.join("link.sock");
+        std::os::unix::fs::symlink(&sock, &link).unwrap();
+        let err = restrict_file(&link).expect_err("a link to a socket is still a link");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(mode_of(&sock), 0o600, "reached through the link, the socket is unchanged");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #199: `O_NONBLOCK` on the descriptor open. A FIFO planted at
+    /// the path must not park the caller in open(2) — a read-only open of
+    /// a FIFO with no writer blocks without it. The call runs on a helper
+    /// thread under a deadline so a regression fails instead of hanging
+    /// the suite.
+    #[cfg(unix)]
+    #[test]
+    fn restrict_file_on_a_fifo_does_not_block() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::time::{Duration, Instant};
+
+        let dir = scratch_dir("restrict_fifo");
+        let fifo = dir.join("fifo");
+        let raw = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(raw.as_ptr(), 0o644) }, 0, "mkfifo fixture");
+
+        let worker = {
+            let fifo = fifo.clone();
+            std::thread::spawn(move || restrict_file(&fifo))
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !worker.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(worker.is_finished(), "restrict_file blocked in open(2) on a FIFO");
+        worker.join().unwrap().unwrap();
+        assert_eq!(mode_of(&fifo), 0o600);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

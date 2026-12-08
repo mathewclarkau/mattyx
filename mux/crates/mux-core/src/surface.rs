@@ -415,6 +415,13 @@ pub struct PtySurface {
     output_epoch: AtomicU64,
     /// Guard + condvar paired with `output_epoch` and `dead` so confirmed sends
     /// block in `wait_timeout` instead of spinning on a 2ms sleep loop.
+    ///
+    /// Issue #199: every take of it — the reader's [`notify_output`] and the
+    /// confirmed-send wait — recovers from poisoning with `into_inner()`.
+    /// The state it pairs is atomic, so there is no invariant to
+    /// re-establish after a panic; and `unwrap()` here used to turn any
+    /// earlier poison into a dead reader thread and a surface that had
+    /// lost its output for good.
     output_lock: Mutex<()>,
     output_cvar: Condvar,
     /// Confirmed-input FIFO state (issue #88): tickets are handed out in
@@ -757,10 +764,7 @@ impl Surface {
                             });
                         }
                     }
-                    {
-                        let _g = pty.output_lock.lock().unwrap();
-                        pty.output_cvar.notify_all();
-                    }
+                    notify_output(pty);
                     // Issue #217: a closed surface's agent/notification rows
                     // were purged by the mux when it left the tree (see
                     // `Surface::seal`); the dying child's trailing output
@@ -823,8 +827,7 @@ impl Surface {
                 }
                 if let Some(pty) = surface.as_pty() {
                     pty.dead.store(true, Ordering::Release);
-                    let _g = pty.output_lock.lock().unwrap();
-                    pty.output_cvar.notify_all();
+                    notify_output(pty);
                 }
                 if let Some(mux) = mux.upgrade() {
                     mux.surface_exited(surface.id);
@@ -960,7 +963,12 @@ impl Surface {
                 writer.write_all(bytes)?;
                 writer.flush()?;
             }
-            let mut guard = pty.output_lock.lock().unwrap();
+            // Issue #199: the reader's lock (`notify_output`), same policy.
+            // The receipt state is atomic and the loop is bounded by
+            // `deadline`, so a poisoned lock AND condvar are taken back
+            // rather than failing the send — or, with `unwrap()`, panicking
+            // the connection thread that asked for it.
+            let mut guard = pty.output_lock.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if pty.dead.load(Ordering::Acquire) {
                     return Ok(());
@@ -977,9 +985,7 @@ impl Surface {
                 let (next_guard, _) = pty
                     .output_cvar
                     .wait_timeout(guard, deadline - now)
-                    .map_err(|_| {
-                        ConfirmedSendError::Io(std::io::Error::other("output condvar poisoned"))
-                    })?;
+                    .unwrap_or_else(|e| e.into_inner());
                 guard = next_guard;
             }
         })();
@@ -1579,6 +1585,90 @@ mod tests {
             crate::AgentState::Blocked
         );
     }
+
+    fn wait_for(mut f: impl FnMut() -> bool, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if f() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        f()
+    }
+
+    /// Issue #199: a poisoned `output_lock` must not take the PTY reader
+    /// thread down. Before the fix every take was `lock().unwrap()`: one
+    /// panic anywhere while holding it (or a future one) and the reader
+    /// died at its next per-chunk notify — the surface then showed no
+    /// output at all, forever, while still looking alive. The lock guards
+    /// only atomic state, so every site now recovers with `into_inner()`.
+    ///
+    /// Walks all three sites on one surface: the per-chunk notify (chunk 1
+    /// after the poison goes through; chunk 2 proves the thread survived
+    /// chunk 1), the confirmed-send wait (a send on the poisoned pair still
+    /// gets its receipt), and the EOF notify (the mux reaps the surface,
+    /// which only happens after that site).
+    #[test]
+    fn poisoned_output_lock_never_kills_the_reader_thread() {
+        use crate::PipeTransport;
+
+        let pipes = PipeTransport::new();
+        let mux = Mux::new("poisoned-output-lock", pipes.options(SurfaceOptions::default()));
+        let surface = mux.new_workspace(None, None).unwrap();
+        let pipe = pipes.pipe(surface.id).expect("spawn registered its surface id");
+        let pty = surface.as_pty().expect("a pipe surface is a pty surface");
+        let epoch = || pty.output_epoch.load(Ordering::Acquire);
+
+        // Sanity: fed output reaches the VT and advances the receipt epoch.
+        pipe.feed(b"before\r\n");
+        assert!(wait_for(|| epoch() == 1, Duration::from_secs(5)), "no output before the poison");
+
+        // Poison the lock the way std defines it: panic while holding it.
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = pty.output_lock.lock().unwrap();
+            panic!("poison output_lock (issue #199 test)");
+        }));
+        assert!(poisoned.is_err(), "the fixture must panic under the lock");
+        assert!(pty.output_lock.lock().is_err(), "output_lock must be poisoned");
+
+        // Site 1: the per-chunk notify. With `unwrap()` the reader panicked
+        // right after applying chunk 1, so chunk 2 never arrived.
+        pipe.feed(b"after-1\r\n");
+        assert!(wait_for(|| epoch() >= 2, Duration::from_secs(5)), "chunk 1 after the poison");
+        pipe.feed(b"after-2\r\n");
+        assert!(
+            wait_for(|| epoch() >= 3, Duration::from_secs(5)),
+            "the reader did not survive its first post-poison notify"
+        );
+        assert!(
+            surface.with_terminal(|t| t.plain_text().unwrap().contains("after-2")).unwrap(),
+            "post-poison output must reach the screen"
+        );
+
+        // Site 3 (and the paired condvar): a confirmed send waits on the
+        // same poisoned pair and must still observe its receipt.
+        let feeder = {
+            let pipe = pipe.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                pipe.feed(b"echo\r\n");
+            })
+        };
+        let sent = surface.write_bytes_confirmed(b"x\n", Duration::from_secs(5));
+        feeder.join().unwrap();
+        sent.expect("a confirmed send must still get its receipt on a poisoned lock");
+        assert_eq!(pipe.take_written(), b"x\n", "the send was written exactly once");
+
+        // Site 2: the EOF notify. `mux.surface_exited` (which reaps the
+        // surface) runs only after it.
+        pipe.exit(0);
+        assert!(wait_for(|| surface.is_dead(), Duration::from_secs(5)), "surface never went dead");
+        assert!(
+            wait_for(|| mux.with_state(|s| s.workspaces.is_empty()), Duration::from_secs(5)),
+            "the reader never reached surface_exited after EOF"
+        );
+    }
 }
 
 /// Classify an OSC desktop notification (issue #126).
@@ -1621,4 +1711,17 @@ fn terminal_scroll_position(term: &Terminal) -> (u64, bool) {
         Some(scrollbar) => (scrollbar.offset, !scrollbar.scrolled_back()),
         None => (0, true),
     }
+}
+
+/// Wake confirmed-send waiters: `output_epoch` or `dead` has moved.
+///
+/// Issue #199: `output_lock` pairs the condvar with state that is entirely
+/// atomic, so a poisoned lock has no invariant to re-establish and is
+/// taken back rather than panicked on. The reader thread calls this once
+/// per chunk and once at EOF; `lock().unwrap()` at either site meant any
+/// earlier poison killed the reader and the surface lost its output for
+/// good (`poisoned_output_lock_never_kills_the_reader_thread`).
+fn notify_output(pty: &PtySurface) {
+    let _guard = pty.output_lock.lock().unwrap_or_else(|e| e.into_inner());
+    pty.output_cvar.notify_all();
 }
