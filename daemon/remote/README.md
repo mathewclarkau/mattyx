@@ -42,6 +42,24 @@ When invoked as `mtyx` (via wrapper/symlink installed during bootstrap), the bin
 18. `pty.close`
 19. `pty.list`
 
+### PTY input delivery (issue #216)
+
+Input that `pty.write` accepted belongs to the persistent session, not to one
+attachment: if the attachment is superseded or detached before its queued bytes
+reach the PTY, those bytes are still written (tmux semantics — input sent before
+a detach still executes). New writes from a detached attachment are still
+rejected.
+
+Optional sequenced input, advertised by the `pty.input.seq_ack` capability:
+1. `pty.attach` takes `input_seq_ack: true` to opt in for that attachment; a
+   fresh attach starts its sequence at 1.
+2. `pty.write` then takes a non-negative `seq` that must be exactly the last
+   accepted sequence + 1; anything else is rejected with the
+   `pty_input_seq_gap` error (`PTY input sequence gap: got N, want M`).
+3. The daemon pushes a coalesced `pty.input_ack` event carrying the cumulative
+   `seq` it has actually written to the PTY, so a client can tell accepted from
+   delivered and wait out `pty_input_queue_full` instead of dropping input.
+
 Current integration in mtyx:
 1. `workspace.remote.configure` now bootstraps this binary over SSH when missing.
 2. Client sends `hello` before enabling remote proxy transport.
