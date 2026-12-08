@@ -6827,3 +6827,176 @@ fn respawn_cli_covers_refusal_force_replay_and_usage() {
     assert_eq!(record["surface"].as_u64(), Some(new_surface), "name maps to the fresh surface");
     assert_eq!(record["state"].as_str(), Some("unknown"), "state resets to unknown");
 }
+
+// --- `mtyx claude resume`: resolve `claude` like the login shell (issue #198) ---
+//
+// The daemon below is started with SHELL=/bin/sh and inherits this test's
+// PATH, which never contains the fixture's <bin>; only the fake login shell
+// puts it on PATH. The fake `claude` is a `#!/usr/bin/env fakenode` script,
+// so its shebang only resolves if the login shell's PATH travelled with the
+// spawn (the nvm-installed-claude shape the issue reports).
+
+/// Writes `contents` to `path` as an executable (mode 0755).
+fn write_executable(path: &std::path::Path, contents: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(path, contents).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// A stand-in login shell whose PATH is `login_dir` plus /usr/bin and /bin
+/// (for `env`) and never the host's, so a real `claude` on the test machine
+/// cannot leak into a probe; `-c` scripts run under /bin/sh, like a real one.
+fn write_fake_login_shell(path: &std::path::Path, login_dir: &str) {
+    write_executable(
+        path,
+        &format!(
+            "#!/bin/sh\nPATH=\"{login_dir}:/usr/bin:/bin\"\nexport PATH\nwhile [ $# -gt 0 ]; do\n[ \"$1\" = \"-c\" ] && exec /bin/sh -c \"$2\"\nshift\ndone\nexit 2\n"
+        ),
+    );
+}
+
+/// A session store under `state_dir` holding one recorded session, so the
+/// CLI invocation sees exactly one resumable session and never the user's.
+fn write_session_store(state_dir: &std::path::Path) {
+    let store = state_dir.join("mattyx");
+    fs::create_dir_all(&store).unwrap();
+    fs::write(
+        store.join("claude-sessions.json"),
+        r#"[{"session_id":"sess-198","cwd":"/tmp","last_event":"Stop","updated_at_ms":1}]"#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn claude_resume_resolves_claude_via_login_shell_and_reports_immediate_exit() {
+    let server = HeadlessServer::start("claude-resolve-exit");
+    let dir = unique_temp_dir("claude-resolve-exit-fixture");
+    let bin_dir = dir.join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    // fakenode: the interpreter only the login PATH knows.
+    write_executable(&bin_dir.join("fakenode"), "#!/bin/sh\nexec /bin/sh \"$@\"\n");
+    // claude: prints why it is giving up — and the PATH it was handed — then
+    // exits non-zero well inside the grace window. The pause lets a
+    // read-screen land first: a child that exits the instant it prints is
+    // gone before any read can (see `watch_pane`).
+    write_executable(
+        &bin_dir.join("claude"),
+        "#!/usr/bin/env fakenode\necho \"fake-claude PATH=$PATH\"\necho 'No conversation found with session ID sess-198.'\nsleep 1\nexit 1\n",
+    );
+    write_fake_login_shell(&dir.join("shell"), &bin_dir.display().to_string());
+    write_session_store(&dir.join("state"));
+    let before = list_workspaces_json(&server);
+
+    let resume = Command::new(bin())
+        .args(["claude", "resume", "sess-198"])
+        .env("MTYX_MUX_SOCKET", &server.socket)
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .env("SHELL", dir.join("shell"))
+        .env("MTYX_CLAUDE_RESUME_GRACE_MS", "1500")
+        .env_remove("MTYX_CLAUDE_BIN")
+        .output()
+        .unwrap();
+
+    assert_eq!(
+        resume.status.code(),
+        Some(1),
+        "an immediate exit must fail the resume\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&resume.stdout),
+        String::from_utf8_lossy(&resume.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&resume.stderr);
+    assert!(
+        stderr.contains("claude exited instead of starting a session"),
+        "stderr must name the failure: {stderr}"
+    );
+    let claude = bin_dir.join("claude");
+    assert!(
+        stderr.contains(&format!("{} via $SHELL -lc", claude.display())),
+        "stderr must name the binary it ran and how it was found: {stderr}"
+    );
+    assert!(
+        stderr.contains("No conversation found with session ID sess-198."),
+        "the pane's last output must be quoted: {stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("fake-claude PATH={}", bin_dir.display())),
+        "the login shell's PATH must reach the pane: {stderr}"
+    );
+    // The failed pane left nothing behind.
+    assert_eq!(list_workspaces_json(&server), before, "no pane may survive a failed resume");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn claude_resume_prints_the_surface_when_claude_stays_running() {
+    let server = HeadlessServer::start("claude-resolve-alive");
+    let dir = unique_temp_dir("claude-resolve-alive-fixture");
+    fs::create_dir_all(&dir).unwrap();
+    // A claude that keeps running, picked through the explicit-binary
+    // override: no login shell can be probed here, so the pane simply gets
+    // the daemon's PATH.
+    write_executable(&dir.join("claude"), "#!/bin/sh\necho 'fake claude up'\nexec sleep 60\n");
+    write_session_store(&dir.join("state"));
+
+    let resume = Command::new(bin())
+        .args(["claude", "resume", "sess-198"])
+        .env("MTYX_MUX_SOCKET", &server.socket)
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .env("SHELL", "/nonexistent/shell")
+        .env("MTYX_CLAUDE_BIN", dir.join("claude"))
+        .env("MTYX_CLAUDE_RESUME_GRACE_MS", "600")
+        .output()
+        .unwrap();
+
+    assert_success(&resume);
+    let surface = String::from_utf8(resume.stdout)
+        .unwrap()
+        .trim()
+        .parse::<u64>()
+        .expect("stdout must be the new surface id");
+    let screen = wait_for_screen(&server, surface, "fake claude up");
+    assert!(screen.contains("fake claude up"), "the pane must run the resolved claude; screen: {screen:?}");
+    let close = cli(&server, &["close-surface", "--surface", &surface.to_string()]);
+    assert_success(&close);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn claude_resume_fails_before_opening_a_pane_when_claude_is_not_resolvable() {
+    let server = HeadlessServer::start("claude-unresolvable");
+    let dir = unique_temp_dir("claude-unresolvable-fixture");
+    fs::create_dir_all(&dir).unwrap();
+    // A login shell whose PATH has no claude anywhere (but still `env`,
+    // which the probe needs to report that PATH).
+    write_fake_login_shell(&dir.join("shell"), "/nonexistent/bin:/usr/bin:/bin");
+    write_session_store(&dir.join("state"));
+    let before = list_workspaces_json(&server);
+
+    let resume = Command::new(bin())
+        .args(["claude", "resume", "sess-198"])
+        .env("MTYX_MUX_SOCKET", &server.socket)
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .env("SHELL", dir.join("shell"))
+        .env_remove("MTYX_CLAUDE_BIN")
+        .output()
+        .unwrap();
+
+    assert_eq!(
+        resume.status.code(),
+        Some(1),
+        "an unresolvable claude must fail the resume\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&resume.stdout),
+        String::from_utf8_lossy(&resume.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&resume.stderr);
+    assert!(
+        stderr.contains("claude is not on the login shell's PATH"),
+        "stderr must name the cause: {stderr}"
+    );
+    assert!(stderr.contains("MTYX_CLAUDE_BIN="), "stderr must offer the override: {stderr}");
+    assert_eq!(list_workspaces_json(&server), before, "no pane may be opened for a failed resume");
+
+    let _ = fs::remove_dir_all(&dir);
+}
