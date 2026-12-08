@@ -718,7 +718,17 @@ impl Mux {
         let pane_ids = self.replay_layout(&screen.layout, screen, initial_pane)?;
 
         for (index, pane) in screen.panes.iter().enumerate() {
-            let pane_id = pane_ids[&index];
+            // Issue #196: a recorded pane no leaf claims (a malformed or
+            // hand-edited snapshot) is skipped with a Status, never a
+            // `HashMap` panic in the daemon's restore path.
+            let Some(&pane_id) = pane_ids.get(&index) else {
+                let message = format!(
+                    "restored screen has no pane for snapshot index {index}; its name and tabs were not restored"
+                );
+                eprintln!("mtyx: {message}");
+                self.emit(MuxEvent::Status(message));
+                continue;
+            };
             if let Some(name) = pane.name {
                 self.rename_pane(pane_id, name.to_string());
             }
@@ -764,7 +774,13 @@ impl Mux {
         if let Some(name) = screen.name {
             self.rename_screen(screen_id, name.to_string());
         }
-        self.focus_pane(pane_ids[&screen.active_pane_index]);
+        // Issue #196: the recorded active pane must be one of the restored
+        // leaves. An index that is not (malformed snapshot) falls back to
+        // the lowest-numbered restored pane, so focus still lands inside
+        // the screen.
+        if let Some(pane) = restored_pane(&pane_ids, screen.active_pane_index) {
+            self.focus_pane(pane);
+        }
         Ok(())
     }
 
@@ -772,6 +788,11 @@ impl Mux {
     /// calls starting from `root`, which represents the whole screen (a single
     /// unsplit pane) going in. Returns every leaf's pane id, keyed by its
     /// snapshot index.
+    ///
+    /// Issue #196: a correct snapshot holds one leaf per index. A layout
+    /// that claims an index twice is the shape the old capture aliasing
+    /// wrote; merging it would silently overwrite the first pane (which
+    /// then restores as a stranger), so that is refused instead.
     fn replay_layout(
         self: &Arc<Self>,
         layout: &crate::persist::RestoreLayout,
@@ -794,7 +815,13 @@ impl Mux {
                 let new_pane = self.with_state(|s| s.pane_of(new_surface.id).unwrap());
                 self.set_ratio(root, *dir, *ratio);
                 let mut map = self.replay_layout(a, screen, root)?;
-                map.extend(self.replay_layout(b, screen, new_pane)?);
+                for (index, pane_id) in self.replay_layout(b, screen, new_pane)? {
+                    if map.insert(index, pane_id).is_some() {
+                        anyhow::bail!(
+                            "layout leaf index {index} appears more than once in the screen layout"
+                        );
+                    }
+                }
                 Ok(map)
             }
         }
@@ -917,7 +944,12 @@ close it first or apply under a new name"
     ) -> anyhow::Result<()> {
         let pane_ids = self.replay_layout_doc(&screen.layout, screen, initial_pane)?;
         for (index, pane) in screen.panes.iter().enumerate() {
-            let pane_id = pane_ids[&index];
+            // `validate()` guarantees every pane index has a leaf; the
+            // lookup stays non-panicking anyway (issue #196).
+            let pane_id = pane_ids
+                .get(&index)
+                .copied()
+                .ok_or_else(|| anyhow::anyhow!("pane {index}: no leaf in the layout tree"))?;
             if let Some(name) = &pane.name {
                 self.rename_pane(pane_id, name.clone());
             }
@@ -1009,7 +1041,9 @@ reattaching to remote session {session_id} on {host} \
         if let Some(name) = &screen.name {
             self.rename_screen(screen_id, name.clone());
         }
-        self.focus_pane(pane_ids[&screen.active_pane]);
+        if let Some(pane) = restored_pane(&pane_ids, screen.active_pane) {
+            self.focus_pane(pane);
+        }
         Ok(())
     }
 
@@ -3196,6 +3230,13 @@ fn leftmost_restore_index(node: &crate::persist::RestoreLayout) -> usize {
         crate::persist::RestoreLayout::Leaf(index) => *index,
         crate::persist::RestoreLayout::Split { a, .. } => leftmost_restore_index(a),
     }
+}
+
+/// The restored pane for snapshot leaf `index`, or the lowest-numbered
+/// restored pane when no leaf claims `index` (issue #196: a lookup, never
+/// `HashMap` indexing, so a malformed snapshot cannot panic the daemon).
+fn restored_pane(pane_ids: &HashMap<usize, PaneId>, index: usize) -> Option<PaneId> {
+    pane_ids.get(&index).or_else(|| pane_ids.values().min()).copied()
 }
 
 fn restore_tab_overrides(tab: &crate::persist::RestoreTab<'_>) -> Option<SpawnOverrides> {
@@ -5621,5 +5662,211 @@ mod tests {
 
         mux.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn cwd_override(dir: &std::path::Path) -> SpawnOverrides {
+        SpawnOverrides {
+            command: None,
+            extra_env: Vec::new(),
+            cwd: Some(dir.to_string_lossy().into_owned()),
+        }
+    }
+
+    /// Every `MuxEvent::Status` currently queued on `events`, in order
+    /// (other event kinds are discarded).
+    fn drain_statuses(events: &Receiver<MuxEvent>) -> Vec<String> {
+        let mut statuses = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let MuxEvent::Status(message) = event {
+                statuses.push(message);
+            }
+        }
+        statuses
+    }
+
+    /// The live session the #196 round-trip test captures: `p1 | (p2 / p3)`
+    /// with distinct cwds, non-default ratios, names on the two panes that
+    /// survive, and `p3` active.
+    fn stale_leaf_session(base: &std::path::Path) -> Arc<Mux> {
+        let dir_a = base.join("a");
+        let dir_c = base.join("c");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_c).unwrap();
+        let (ov_a, ov_c) = (cwd_override(&dir_a), cwd_override(&dir_c));
+
+        let mux = test_mux();
+        let s1 = mux.new_workspace_with_overrides(Some("work".into()), None, Some(&ov_a)).unwrap();
+        let p1 = mux.with_state(|s| s.pane_of(s1.id).unwrap());
+        let s2 = mux
+            .split_with_overrides(p1, SplitDir::Right, None, Some(&SpawnOverrides::default()), None)
+            .unwrap();
+        let p2 = mux.with_state(|s| s.pane_of(s2.id).unwrap());
+        let s3 = mux.split_with_overrides(p2, SplitDir::Down, None, Some(&ov_c), None).unwrap();
+        let p3 = mux.with_state(|s| s.pane_of(s3.id).unwrap());
+        assert!(mux.set_ratio(p1, SplitDir::Right, 0.4));
+        assert!(mux.set_ratio(p2, SplitDir::Down, 0.3));
+        assert!(mux.rename_pane(p1, "alpha".into()));
+        assert!(mux.rename_pane(p3, "gamma".into()));
+        assert!(mux.focus_pane(p3));
+
+        // The #196 premise: p2 is still a leaf of the layout tree but has
+        // left `state.panes`.
+        assert!(mux.state.lock().unwrap().panes.remove(&p2).is_some());
+        mux
+    }
+
+    /// Issue #196: capture -> save -> load -> restore of a screen with 2
+    /// live + 1 stale pane. The stale leaf used to be recorded as a second
+    /// `Leaf(0)`, so restore split off a stranger pane and resolved a
+    /// recorded pane to the wrong live pane; now exactly the two live
+    /// panes come back, with their cwd, names, split geometry and focus.
+    #[test]
+    fn restore_round_trips_a_screen_with_a_stale_leaf() {
+        let base =
+            std::env::temp_dir().join(format!("mtyx-restore-stale-leaf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let live = stale_leaf_session(&base);
+        let dir_a = base.join("a").to_string_lossy().into_owned();
+        let dir_c = base.join("c").to_string_lossy().into_owned();
+
+        let snapshot = live.with_state(|s| crate::persist::capture(s));
+        let (_, path) = snapshot_scratch("stale_leaf_round_trip");
+        snapshot.save(&path).unwrap();
+
+        let restored = test_mux();
+        let events = restored.subscribe();
+        restored.restore_session_decided(crate::platform::SnapshotTrustDecision::Accept, &path);
+
+        let statuses = drain_statuses(&events);
+        assert!(
+            !statuses.iter().any(
+                |s| s.contains("failed to restore") || s.contains("no pane for snapshot index")
+            ),
+            "a stale leaf must restore cleanly, got statuses {statuses:?}"
+        );
+        restored.with_state(|s| {
+            assert_eq!(s.workspaces.len(), 1);
+            assert_eq!(s.workspaces[0].name, "work");
+            let screen = &s.workspaces[0].screens[0];
+            let mut ids = Vec::new();
+            screen.root.pane_ids(&mut ids);
+            assert_eq!(ids.len(), 2, "exactly the two live panes, not one per leaf: {ids:?}");
+            match &screen.root {
+                // p2's split lost its "a" side and collapsed; the p1/p3
+                // split keeps its own ratio.
+                Node::Split { dir, ratio, a, b } => {
+                    assert!(matches!(dir, SplitDir::Right));
+                    assert!((ratio - 0.4).abs() < 1e-6, "ratio {ratio}");
+                    assert!(matches!(**a, Node::Leaf(_)));
+                    assert!(matches!(**b, Node::Leaf(_)));
+                }
+                other => panic!("expected the surviving split, got {other:?}"),
+            }
+            let cwds: Vec<_> =
+                ids.iter().map(|pid| s.surfaces[&s.panes[pid].tabs[0]].cwd()).collect();
+            assert_eq!(cwds, vec![Some(dir_a.clone()), Some(dir_c.clone())]);
+            let names: Vec<_> = ids.iter().map(|pid| s.panes[pid].name.clone()).collect();
+            assert_eq!(names, vec![Some("alpha".into()), Some("gamma".into())]);
+            assert_eq!(screen.active_pane, ids[1], "the recorded active pane (p3) stays active");
+            assert_eq!(s.panes.len(), 2);
+            assert_eq!(s.surfaces.len(), 2);
+        });
+
+        restored.shutdown();
+        live.shutdown();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Issue #196: a snapshot whose layout does not reference every
+    /// recorded pane (here a single `Leaf(0)` for two panes - a malformed
+    /// or hand-edited file) must degrade, not panic: the unreferenced pane
+    /// is skipped with a Status and the rest of the screen still restores.
+    #[test]
+    fn restore_skips_a_recorded_pane_with_no_layout_leaf_instead_of_panicking() {
+        let (_dir, path) = snapshot_scratch("unreferenced_pane");
+        std::fs::write(
+            &path,
+            r#"{
+                "workspaces": [{
+                    "name": "work",
+                    "active_screen": 0,
+                    "screens": [{
+                        "active_pane_index": 0,
+                        "layout": { "Leaf": 0 },
+                        "panes": [
+                            { "name": "a", "active_tab_index": 0, "tabs": [{ "cwd": "/" }] },
+                            { "name": "b", "active_tab_index": 0, "tabs": [{ "cwd": "/" }] }
+                        ]
+                    }]
+                }],
+                "active_workspace": 0
+            }"#,
+        )
+        .unwrap();
+
+        let mux = test_mux();
+        let events = mux.subscribe();
+        mux.restore_session_decided(crate::platform::SnapshotTrustDecision::Accept, &path);
+
+        let statuses = drain_statuses(&events);
+        assert!(
+            statuses.iter().any(|s| s.contains("snapshot index 1")),
+            "the skipped pane must be reported, got statuses {statuses:?}"
+        );
+        mux.with_state(|s| {
+            let screen = &s.workspaces[0].screens[0];
+            assert!(matches!(screen.root, Node::Leaf(_)));
+            assert_eq!(s.panes.len(), 1);
+            assert_eq!(s.panes.values().next().unwrap().name.as_deref(), Some("a"));
+        });
+        mux.shutdown();
+    }
+
+    /// Issue #196: a layout that claims one index twice is the exact shape
+    /// the old capture aliasing wrote. Restore must refuse that screen
+    /// loudly (per-workspace Status) instead of letting the second leaf
+    /// overwrite the first in the pane map and mis-restore.
+    #[test]
+    fn restore_refuses_a_layout_that_repeats_a_leaf_index() {
+        let (_dir, path) = snapshot_scratch("repeated_leaf");
+        std::fs::write(
+            &path,
+            r#"{
+                "workspaces": [{
+                    "name": "work",
+                    "active_screen": 0,
+                    "screens": [{
+                        "active_pane_index": 1,
+                        "layout": {
+                            "Split": {
+                                "dir": "Right",
+                                "ratio": 0.4,
+                                "a": { "Leaf": 0 },
+                                "b": { "Split": { "dir": "Down", "ratio": 0.3, "a": { "Leaf": 0 }, "b": { "Leaf": 1 } } }
+                            }
+                        },
+                        "panes": [
+                            { "name": "a", "active_tab_index": 0, "tabs": [{ "cwd": "/" }] },
+                            { "name": "b", "active_tab_index": 0, "tabs": [{ "cwd": "/" }] }
+                        ]
+                    }]
+                }],
+                "active_workspace": 0
+            }"#,
+        )
+        .unwrap();
+
+        let mux = test_mux();
+        let events = mux.subscribe();
+        mux.restore_session_decided(crate::platform::SnapshotTrustDecision::Accept, &path);
+
+        let statuses = drain_statuses(&events);
+        assert!(
+            statuses
+                .iter()
+                .any(|s| s.contains("failed to restore workspace") && s.contains("more than once")),
+            "a repeated leaf index must be refused loudly, got statuses {statuses:?}"
+        );
+        mux.shutdown();
     }
 }

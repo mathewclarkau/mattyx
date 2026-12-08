@@ -285,7 +285,14 @@ fn capture_screen(state: &State, screen: &Screen) -> ScreenSnapshot {
     let mut pane_ids = Vec::new();
     screen.root.pane_ids(&mut pane_ids);
     pane_ids.retain(|pid| state.panes.contains_key(pid));
-    let index_of = |id: PaneId| pane_ids.iter().position(|&p| p == id).unwrap_or(0);
+    // Issue #196: a leaf whose pane is gone has no index. Aliasing it
+    // onto 0 (`unwrap_or(0)`) recorded two `Leaf(0)` nodes for a `panes`
+    // vector shorter than the leaf count, and restore resolved the
+    // second one to a stranger pane while a recorded pane's name/cwd
+    // landed on the wrong live pane. `capture_node` drops such a leaf
+    // instead; only the active-pane fallback (an index, not a leaf) may
+    // default to 0.
+    let index_of = |id: PaneId| pane_ids.iter().position(|&p| p == id);
 
     let panes = pane_ids
         .iter()
@@ -320,21 +327,38 @@ fn capture_screen(state: &State, screen: &Screen) -> ScreenSnapshot {
 
     ScreenSnapshot {
         name: screen.name.clone(),
-        active_pane_index: index_of(screen.active_pane),
-        layout: capture_node(&screen.root, &index_of),
+        active_pane_index: index_of(screen.active_pane).unwrap_or(0),
+        // A screen with no live leaf at all still records one leaf (the
+        // schema has no empty layout), which restore rebuilds as a single
+        // default pane.
+        layout: capture_node(&screen.root, &index_of).unwrap_or(LayoutSnapshot::Leaf(0)),
         panes,
     }
 }
 
-fn capture_node(node: &Node, index_of: &impl Fn(PaneId) -> usize) -> LayoutSnapshot {
+/// The live shape of `node`: every leaf mapped to its snapshot index. A
+/// subtree with no live leaf is left out entirely, so a split that lost
+/// one side collapses to the other (what `Node::remove_leaf` does to the
+/// live tree) and the recorded tree holds exactly one `Leaf(i)` per
+/// `panes[i]`, in tree order. `None` when nothing under `node` survives.
+fn capture_node(
+    node: &Node,
+    index_of: &impl Fn(PaneId) -> Option<usize>,
+) -> Option<LayoutSnapshot> {
     match node {
-        Node::Leaf(id) => LayoutSnapshot::Leaf(index_of(*id)),
-        Node::Split { dir, ratio, a, b } => LayoutSnapshot::Split {
-            dir: (*dir).into(),
-            ratio: *ratio,
-            a: Box::new(capture_node(a, index_of)),
-            b: Box::new(capture_node(b, index_of)),
-        },
+        Node::Leaf(id) => index_of(*id).map(LayoutSnapshot::Leaf),
+        Node::Split { dir, ratio, a, b } => {
+            match (capture_node(a, index_of), capture_node(b, index_of)) {
+                (Some(a), Some(b)) => Some(LayoutSnapshot::Split {
+                    dir: (*dir).into(),
+                    ratio: *ratio,
+                    a: Box::new(a),
+                    b: Box::new(b),
+                }),
+                (a_only, None) => a_only,
+                (None, b_only) => b_only,
+            }
+        }
     }
 }
 
@@ -723,54 +747,140 @@ mod tests {
         assert!(!dir.join("session-backups").exists(), "no backups should be created for valid 0.x snapshots");
     }
 
-    #[test]
-    fn capture_screen_tolerates_stale_active_pane_and_missing_leaf() {
-        use std::collections::HashMap;
-        use crate::model::{Pane, Workspace};
+    fn test_pane(id: PaneId, name: &str) -> crate::model::Pane {
+        crate::model::Pane {
+            id,
+            name: Some(name.into()),
+            tabs: vec![],
+            active_tab: 0,
+            active_at: 0,
+            worktrees: vec![],
+        }
+    }
 
-        let mut panes = HashMap::new();
-        panes.insert(
-            1,
-            Pane {
-                id: 1,
-                name: Some("p1".into()),
-                tabs: vec![],
-                active_tab: 0,
-                active_at: 0,
-                worktrees: vec![],
-            },
-        );
-        let state = State {
+    /// Leaf indices of a recorded layout, in tree order.
+    fn leaf_indices(layout: &LayoutSnapshot) -> Vec<usize> {
+        fn walk(node: &LayoutSnapshot, out: &mut Vec<usize>) {
+            match node {
+                LayoutSnapshot::Leaf(i) => out.push(*i),
+                LayoutSnapshot::Split { a, b, .. } => {
+                    walk(a, out);
+                    walk(b, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(layout, &mut out);
+        out
+    }
+
+    fn test_screen(root: Node, active_pane: PaneId) -> State {
+        use crate::model::{Screen, Workspace};
+        use std::collections::HashMap;
+        State {
             workspaces: vec![Workspace {
                 id: 10,
                 name: "w".into(),
-                screens: vec![Screen {
-                    id: 20,
-                    name: None,
-                    root: Node::Split {
-                        dir: SplitDir::Right,
-                        ratio: 0.5,
-                        a: Box::new(Node::Leaf(1)),
-                        // Leaf 2 is missing from `state.panes`.
-                        b: Box::new(Node::Leaf(2)),
-                    },
-                    // Active pane 999 is not present in `root`.
-                    active_pane: 999,
-                    zoomed: None,
-                }],
+                screens: vec![Screen { id: 20, name: None, root, active_pane, zoomed: None }],
                 active_screen: 0,
                 color: None,
                 icon: None,
             }],
             active_workspace: 0,
-            panes,
+            panes: HashMap::new(),
             surfaces: HashMap::new(),
-        };
+        }
+    }
+
+    #[test]
+    fn capture_screen_tolerates_stale_active_pane_and_missing_leaf() {
+        let mut state = test_screen(
+            Node::Split {
+                dir: SplitDir::Right,
+                ratio: 0.5,
+                a: Box::new(Node::Leaf(1)),
+                // Leaf 2 is missing from `state.panes`.
+                b: Box::new(Node::Leaf(2)),
+            },
+            // Active pane 999 is not present in `root`.
+            999,
+        );
+        state.panes.insert(1, test_pane(1, "p1"));
 
         let snapshot = capture(&state);
         let screen = &snapshot.workspaces[0].screens[0];
         assert_eq!(screen.active_pane_index, 0);
         assert_eq!(screen.panes.len(), 1);
         assert_eq!(screen.panes[0].name.as_deref(), Some("p1"));
+        // Issue #196: the split lost its "b" side, so it collapses to
+        // the one surviving leaf - never a second `Leaf(0)` beside it.
+        assert_eq!(leaf_indices(&screen.layout), vec![0]);
+    }
+
+    /// Issue #196: 2 live + 1 stale pane. The stale leaf is dropped from
+    /// the recorded layout and its split collapsed, so the layout holds
+    /// exactly one `Leaf(i)` per `panes[i]` and restore replays the two
+    /// live panes with the surviving split's geometry. (The old
+    /// `unwrap_or(0)` recorded `Leaf(0)` twice here.)
+    #[test]
+    fn capture_screen_drops_a_stale_leaf_instead_of_aliasing_it_onto_index_0() {
+        let mut state = test_screen(
+            Node::Split {
+                dir: SplitDir::Right,
+                ratio: 0.4,
+                a: Box::new(Node::Leaf(1)),
+                b: Box::new(Node::Split {
+                    dir: SplitDir::Down,
+                    ratio: 0.3,
+                    // Leaf 2 is missing from `state.panes`.
+                    a: Box::new(Node::Leaf(2)),
+                    b: Box::new(Node::Leaf(3)),
+                }),
+            },
+            3,
+        );
+        state.panes.insert(1, test_pane(1, "p1"));
+        state.panes.insert(3, test_pane(3, "p3"));
+
+        let snapshot = capture(&state);
+        let screen = &snapshot.workspaces[0].screens[0];
+        assert_eq!(screen.active_pane_index, 1);
+        assert_eq!(screen.panes.len(), 2);
+        assert_eq!(screen.panes[0].name.as_deref(), Some("p1"));
+        assert_eq!(screen.panes[1].name.as_deref(), Some("p3"));
+        assert_eq!(leaf_indices(&screen.layout), vec![0, 1]);
+        match &screen.layout {
+            // The inner split lost its "a" side and collapses to Leaf(3)'s
+            // index; the outer split keeps its own ratio.
+            LayoutSnapshot::Split { dir, ratio, a, b } => {
+                assert!(matches!(dir, DirSnapshot::Right));
+                assert!((ratio - 0.4).abs() < 1e-6);
+                assert!(matches!(**a, LayoutSnapshot::Leaf(0)));
+                assert!(matches!(**b, LayoutSnapshot::Leaf(1)));
+            }
+            LayoutSnapshot::Leaf(i) => panic!("expected the surviving split, got Leaf({i})"),
+        }
+    }
+
+    /// Issue #196: the degenerate case - no leaf of the screen is live -
+    /// records a single leaf with no panes, which restore rebuilds as one
+    /// default pane rather than a tree of `Leaf(0)` strangers.
+    #[test]
+    fn capture_screen_with_no_live_leaf_records_a_single_leaf() {
+        let state = test_screen(
+            Node::Split {
+                dir: SplitDir::Right,
+                ratio: 0.5,
+                a: Box::new(Node::Leaf(1)),
+                b: Box::new(Node::Leaf(2)),
+            },
+            1,
+        );
+
+        let snapshot = capture(&state);
+        let screen = &snapshot.workspaces[0].screens[0];
+        assert!(screen.panes.is_empty());
+        assert_eq!(screen.active_pane_index, 0);
+        assert_eq!(leaf_indices(&screen.layout), vec![0]);
     }
 }
