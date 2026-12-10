@@ -27,12 +27,6 @@ mtyx update           # download, sha256-verify, and atomically swap the binary
 mtyx update --check   # check for a newer release without downloading
 ```
 
-### Arch Linux (AUR)
-
-```bash
-paru -S mtyx-bin
-```
-
 ### Build from source
 
 ```bash

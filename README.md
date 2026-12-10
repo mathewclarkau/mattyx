@@ -84,19 +84,6 @@ Install directly from the release formula asset (rendered per release by `script
 brew install https://github.com/mathewclarkau/mattyx/releases/latest/download/mattyx.rb
 ```
 
-### 3. Nix flake (`x86_64-linux`, `aarch64-linux`, `aarch64-darwin`, `x86_64-darwin`)
-
-The flake takes the version from `MTYX_VERSION` — never from the stale `Cargo.toml` floor, since the pushed `v*` tag is the only version source (#71) — so tell it the release being built, typically the output of `git describe --tags --match 'v*'`:
-
-```bash
-# from a checkout:
-MTYX_VERSION="$(git describe --tags --match 'v*')" nix build --impure .#mtyx
-# or run a specific release tag:
-MTYX_VERSION=0.27.0 nix run --impure github:mathewclarkau/mattyx/v0.27.0?submodules=1#mtyx
-```
-
-`--impure` is required because flakes evaluate purely by default (environment variables are invisible to them); without `MTYX_VERSION` the flake fails loudly instead of building a mislabeled binary. The nixpkgs input and the Rust toolchain (1.97) are pinned in `flake.nix`. Note: the ghostty zig-dependency prefetch needs network access, which the Nix sandbox denies — add `--option sandbox false` until it is converted to fixed-output derivations (see the note in `flake.nix`).
-
 ### Direct binary download & in-place updates
 
 Release assets are published for **5 platforms** (`mtyx-linux-x86_64`, `mtyx-linux-aarch64`, `mtyx-macos-aarch64`, `mtyx-macos-x86_64`, `mtyx-windows-x86_64.exe`), each accompanied by a `<asset>.sha256` sidecar:
@@ -116,13 +103,6 @@ Once installed, upgrade in place at any time (downloads the matching release ass
 mtyx update           # download, sha256-verify, and install the latest release
 mtyx update --check   # check for a newer release without downloading
 ```
-
-### Arch Linux (AUR)
-
-```bash
-paru -S mtyx-bin        # or: yay -S mtyx-bin
-```
-
 
 ### Build from source
 
