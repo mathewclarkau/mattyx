@@ -97,6 +97,14 @@ chmod +x ~/.local/bin/mtyx
 Built by [`.github/workflows/release.yml`](./.github/workflows/release.yml) from a tagged commit, the same way
 `bootstrap.sh` builds it locally.
 
+**macOS first run.** The macOS release binaries carry an ad-hoc code signature: they are **not** signed with an Apple Developer ID certificate and **not** notarized — an interim trust model in which the `.sha256` sidecar remains the integrity check. The install script, `mtyx update`, and Homebrew fetch with `curl` and do not set `com.apple.quarantine`, so the browser-download Gatekeeper block does not apply to those install paths. If you download `mtyx-macos-aarch64` or `mtyx-macos-x86_64` from the Releases page in a browser, Gatekeeper blocks the quarantined file on first launch, and right-click → Open no longer bypasses that on current macOS. Either clear the quarantine flag from the downloaded file (adjust the path and arch to match what you saved):
+
+```bash
+xattr -d com.apple.quarantine ~/Downloads/mtyx-macos-aarch64
+```
+
+or try to launch it once, then approve it under **System Settings → Privacy & Security → Open Anyway**.
+
 Once installed, upgrade in place at any time (downloads the matching release asset, verifies its `.sha256` sidecar, and atomically swaps the binary):
 
 ```bash
