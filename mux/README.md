@@ -15,7 +15,7 @@
 
 ## Build
 
-Builds need zig 0.15.2, a Rust toolchain, and the `ghostty` submodule initialized. The `ghostty-vt-sys` crate builds `libghostty-vt.a` from the submodule with zig before compiling the Rust crates.
+Builds need only a Rust toolchain (1.97+) and `curl` (or `MTYX_VT_LIB_DIR` pointing at a local prebuilt archive for offline builds). `ghostty-vt-sys/build.rs` fetches and SHA-256-verifies the prebuilt `libghostty-vt` static archive automatically and compiles the committed FFI bindings — no Zig, `clang`/`libclang`, or `ghostty` submodule checkout is required.
 
 ```bash
 cd mux

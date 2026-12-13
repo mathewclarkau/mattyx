@@ -4,7 +4,7 @@
 mattyx is a high-performance terminal multiplexer ported to Linux with a modular architecture:
 - `mux-core`: Foundational multiplexer models (`model.rs`), binary split tree geometry & layout (`layout.rs`), surface abstraction over PTY & VT (`surface.rs`), core engine (`mux.rs`), and Unix domain socket IPC server (`server.rs`).
 - `mux-tui`: Terminal user interface front-end, screen rendering (`ui/`), keyboard event loop and prefix handling (`app.rs`, `config.rs`), client socket CLI subcommands (`cli.rs`, `main.rs`), and WASM plugin host runtime (`plugin_host.rs`).
-- `ghostty-vt-sys` / `ghostty-vt`: Vendored Ghostty virtual terminal emulator engine compiled via Zig 0.15.2.
+- `ghostty-vt-sys` / `ghostty-vt`: Ghostty virtual terminal emulator engine linked from prebuilt, SHA-256-verified static archives (`.github/workflows/vt-libs.yml`) with committed FFI bindings.
 - `daemon/remote`: Standalone Go daemon (`mtyxd-remote`) providing remote headless PTY/SSH management.
 - `.github/workflows/pr-build.yml`: Pull request CI pipeline validating multi-platform builds and test suites.
 
