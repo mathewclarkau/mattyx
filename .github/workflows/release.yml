@@ -130,6 +130,26 @@ jobs:
         if: runner.os != 'Windows'
         run: chmod +x "dist/mtyx-${{ matrix.platform }}-${{ matrix.arch }}${{ matrix.exe_suffix }}"
 
+      - name: Ad-hoc codesign macOS binary
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          bin="dist/mtyx-${{ matrix.platform }}-${{ matrix.arch }}${{ matrix.exe_suffix }}"
+          # Ad-hoc (`-`) signature: no certificate, no Developer ID, not
+          # notarized. `--force` replaces the linker's default ad-hoc
+          # signature on the aarch64 build and adds one to the x86_64
+          # cross-build (whose linker emits no LC_CODE_SIGNATURE at all).
+          codesign --force --sign - --timestamp=none "$bin"
+
+      - name: Verify macOS code signature before upload
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          bin="dist/mtyx-${{ matrix.platform }}-${{ matrix.arch }}${{ matrix.exe_suffix }}"
+          codesign --verify --strict -v "$bin"
+          codesign -dv "$bin" 2>&1 | grep -Fx 'Signature=adhoc' \
+            || { echo "::error::$bin is not ad-hoc signed"; exit 1; }
+
       - name: Generate sha256 sidecar
         run: |
           set -euo pipefail
