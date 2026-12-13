@@ -66,7 +66,10 @@ fn resolve_version() -> String {
         return normalise(&explicit);
     }
     let fallback = || env("CARGO_PKG_VERSION").unwrap_or_else(|| "unknown".to_string());
-    let mut version = match git(&["describe", "--tags"]) {
+    // Match only `v<digit>*` semver release tags so auxiliary artifact tags
+    // (such as `ghostty-vt-*` from #238) never displace the leading semver
+    // triple invariant pinned by `version_is_not_the_stale_placeholder`.
+    let mut version = match git(&["describe", "--tags", "--match", "v[0-9]*"]) {
         Some(described) => normalise(&described),
         // No tag in reach. Keep the manifest triple as the floor and
         // append the commit, so the string still says which build this
