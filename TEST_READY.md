@@ -26,11 +26,10 @@ The E2E test suite implements a 4-tier systematic verification architecture cove
 
 ## 2. Test Execution Commands
 
-All commands strictly follow the pinned repository toolchain (`ZIG` and Rust 1.97.0).
+All commands strictly follow the pinned repository toolchain (Rust 1.97.0).
 
 ### Run the Complete E2E Suite (All 60 Tests)
 ```bash
-export ZIG="$PWD/.tools/zig-x86_64-linux-0.15.2/zig"
 cd mux && cargo +1.97 test -p mux-tui --test e2e_requirements -- --test-threads=1
 ```
 
@@ -38,43 +37,36 @@ cd mux && cargo +1.97 test -p mux-tui --test e2e_requirements -- --test-threads=
 
 #### Feature R1 (WASM Plugin Multi-Call Execution)
 ```bash
-export ZIG="$PWD/.tools/zig-x86_64-linux-0.15.2/zig"
 cd mux && cargo +1.97 test -p mux-tui --test e2e_requirements test_r1
 ```
 
 #### Feature R2 (Pane Zoom Toggle)
 ```bash
-export ZIG="$PWD/.tools/zig-x86_64-linux-0.15.2/zig"
 cd mux && cargo +1.97 test -p mux-tui --test e2e_requirements test_r2
 ```
 
 #### Feature R3 (Screen Text Synchronization `wait-for`)
 ```bash
-export ZIG="$PWD/.tools/zig-x86_64-linux-0.15.2/zig"
 cd mux && cargo +1.97 test -p mux-tui --test e2e_requirements test_r3
 ```
 
 #### Feature R4 (Direct Process Spawning `run`)
 ```bash
-export ZIG="$PWD/.tools/zig-x86_64-linux-0.15.2/zig"
 cd mux && cargo +1.97 test -p mux-tui --test e2e_requirements test_r4
 ```
 
 #### Feature R5 (PR CI Hardening)
 ```bash
-export ZIG="$PWD/.tools/zig-x86_64-linux-0.15.2/zig"
 cd mux && cargo +1.97 test -p mux-tui --test e2e_requirements test_r5
 ```
 
 #### Tier 3 (Pairwise Cross-Feature Interactions)
 ```bash
-export ZIG="$PWD/.tools/zig-x86_64-linux-0.15.2/zig"
 cd mux && cargo +1.97 test -p mux-tui --test e2e_requirements test_tier3
 ```
 
 #### Tier 4 (Real-World Application Scenarios)
 ```bash
-export ZIG="$PWD/.tools/zig-x86_64-linux-0.15.2/zig"
 cd mux && cargo +1.97 test -p mux-tui --test e2e_requirements test_tier4
 ```
 

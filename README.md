@@ -108,15 +108,8 @@ mtyx update --check   # check for a newer release without downloading
 
 #### Prerequisites
 
-- **Rust** (stable, via [rustup](https://rustup.rs) or your distro) — builds `mux-core`/`mux-tui`.
-- **`clang`/libclang** — `ghostty-vt-sys` uses `bindgen` to generate FFI bindings against libclang at build time.
-  Debian/Ubuntu: `apt install clang libclang-dev`. Fedora: `dnf install clang clang-devel`. Arch: `pacman -S clang`.
-- **`git`, `curl`, `tar`** — standard on most systems; `bootstrap.sh` uses them to fetch the pinned zig toolchain.
-- Zig is **not** a prerequisite — `scripts/bootstrap.sh` downloads the exact pinned version (0.15.2) into
-  `.tools/` itself, without touching any system zig install. The pin isn't paranoia: zig is pre-1.0 and zig
-  0.16 breaks this build with at least two unrelated stdlib signature changes (`Dir.readFileAlloc`'s new
-  `Io`-threaded signature, `std.process.EnvMap` moving) within the first few seconds of the build graph —
-  confirmed by patching around both and hitting more.
+- **Rust** (stable 1.97+, via [rustup](https://rustup.rs) or your distro) — builds `mux-core`/`mux-tui`.
+- **`curl`** — standard on Linux, macOS, and Windows; `ghostty-vt-sys/build.rs` uses it on first build to fetch and SHA-256-verify the prebuilt `libghostty-vt` static archive for your target (for air-gapped or vendored builds, set `MTYX_VT_LIB_DIR` to a local directory holding the archive instead). Neither `clang`/`libclang`, `bindgen`, a local Zig toolchain, nor a `ghostty/` submodule checkout is required.
 - **Go** is only needed for [remote/SSH workspaces](./mux/docs/getting-started.md#remote-ssh-workspaces) — `mtyx
   ssh <host>` shells out to `go build` on first connection to a given host, to cross-compile the vendored
   `mtyxd-remote` daemon for that host's OS/arch. Everything else builds and runs without Go installed.
@@ -124,17 +117,11 @@ mtyx update --check   # check for a newer release without downloading
 #### Clone, build, and put it on your `PATH`
 
 ```bash
-git clone --recurse-submodules https://github.com/mathewclarkau/mattyx.git
+git clone https://github.com/mathewclarkau/mattyx.git
 cd mattyx
-./scripts/bootstrap.sh                                          # fetches zig, builds mux-tui in release mode
+./scripts/bootstrap.sh                                     # builds mux-tui in release mode (or: cd mux && cargo build --release -p mux-tui)
 ln -sf "$(pwd)/mux/target/release/mtyx" ~/.local/bin/mtyx  # requires ~/.local/bin on PATH
 ```
-
-Forgot `--recurse-submodules`? `bootstrap.sh` initializes the `ghostty` submodule itself if it's missing, so a
-plain `git clone` followed by `./scripts/bootstrap.sh` also works. It also applies this repo's patches to the
-submodule (see [`patches/README.md`](./patches/README.md) — the submodule pointer stays on the real upstream
-commit; local changes are layered on top so a fresh clone can always fetch it), and is idempotent to re-run
-(skips the zig download and does an incremental `cargo build` if nothing changed).
 
 ### Run it
 

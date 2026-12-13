@@ -1,0 +1,298 @@
+name: VT Static Libraries
+
+# Issue #238 (zig-independence 1/4): sole consumer of the pinned Zig 0.15.2
+# toolchain. Builds `libghostty-vt` once per supported Rust target from the
+# pinned `ghostty/` gitlink + `patches/*.patch` with `-Dcpu=baseline` and
+# publishes the static archives + `.sha256` sidecars on `ghostty-vt-*` tags
+# (marked `prerelease: true`, `make_latest: false` so `/releases/latest` and
+# `mtyx update` continue pointing at semver `v*` releases).
+#
+# Target -> published release asset map (consumed by `ghostty-vt-sys/build.rs`):
+#   x86_64-unknown-linux-gnu  -> libghostty-vt-x86_64-unknown-linux-gnu.a
+#   aarch64-unknown-linux-gnu -> libghostty-vt-aarch64-unknown-linux-gnu.a
+#   x86_64-apple-darwin       -> libghostty-vt-x86_64-apple-darwin.a
+#   aarch64-apple-darwin      -> libghostty-vt-aarch64-apple-darwin.a
+#   x86_64-pc-windows-gnu     -> ghostty-vt-static-x86_64-pc-windows-gnu.lib
+#   x86_64-pc-windows-msvc    -> ghostty-vt-static-x86_64-pc-windows-msvc.lib
+#   aarch64-pc-windows-msvc   -> ghostty-vt-static-aarch64-pc-windows-msvc.lib
+# Each asset is accompanied by `<asset>.sha256` generated via `scripts/sha256.sh`.
+
+on:
+  push:
+    tags:
+      - "ghostty-vt-*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: vt-lib (${{ matrix.rust_target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rust_target: x86_64-unknown-linux-gnu
+            zig_target: x86_64-linux-gnu
+            os: ubuntu-latest
+            zig_arch: x86_64
+            zig_os: linux
+            exe_suffix: ""
+            zig_lib: libghostty-vt.a
+            asset_name: libghostty-vt-x86_64-unknown-linux-gnu.a
+          - rust_target: aarch64-unknown-linux-gnu
+            zig_target: aarch64-linux-gnu
+            os: ubuntu-24.04-arm
+            zig_arch: aarch64
+            zig_os: linux
+            exe_suffix: ""
+            zig_lib: libghostty-vt.a
+            asset_name: libghostty-vt-aarch64-unknown-linux-gnu.a
+          - rust_target: x86_64-apple-darwin
+            zig_target: x86_64-macos
+            os: macos-15
+            zig_arch: aarch64
+            zig_os: macos
+            exe_suffix: ""
+            zig_lib: libghostty-vt.a
+            asset_name: libghostty-vt-x86_64-apple-darwin.a
+          - rust_target: aarch64-apple-darwin
+            zig_target: aarch64-macos
+            os: macos-15
+            zig_arch: aarch64
+            zig_os: macos
+            exe_suffix: ""
+            zig_lib: libghostty-vt.a
+            asset_name: libghostty-vt-aarch64-apple-darwin.a
+          - rust_target: x86_64-pc-windows-gnu
+            zig_target: x86_64-windows-gnu
+            os: ubuntu-latest
+            zig_arch: x86_64
+            zig_os: linux
+            exe_suffix: ""
+            zig_lib: ghostty-vt-static.lib
+            asset_name: ghostty-vt-static-x86_64-pc-windows-gnu.lib
+          # windows-2022 pinned (issue #219: MSVC 14.52 on newer images
+          # requires Clang >= 22, incompatible with zig 0.15.2's bundled clang).
+          - rust_target: x86_64-pc-windows-msvc
+            zig_target: x86_64-windows-msvc
+            os: windows-2022
+            zig_arch: x86_64
+            zig_os: windows
+            exe_suffix: ".exe"
+            zig_lib: ghostty-vt-static.lib
+            asset_name: ghostty-vt-static-x86_64-pc-windows-msvc.lib
+          - rust_target: aarch64-pc-windows-msvc
+            zig_target: aarch64-windows-msvc
+            os: windows-2022
+            zig_arch: x86_64
+            zig_os: windows
+            exe_suffix: ".exe"
+            zig_lib: ghostty-vt-static.lib
+            asset_name: ghostty-vt-static-aarch64-pc-windows-msvc.lib
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: recursive
+
+      - name: Prepare patched ghostty source
+        run: bash scripts/prepare-ghostty-src.sh
+
+      - name: Fetch pinned Zig 0.15.2
+        env:
+          ZIG_VERSION: "0.15.2"
+          ZIG_ARCH: ${{ matrix.zig_arch }}
+          ZIG_OS: ${{ matrix.zig_os }}
+          EXE_SUFFIX: ${{ matrix.exe_suffix }}
+        run: |
+          set -euo pipefail
+          TOOLS_DIR="$PWD/.tools"
+          ZIG_DIR="$TOOLS_DIR/zig-${ZIG_ARCH}-${ZIG_OS}-${ZIG_VERSION}"
+          ZIG_BIN="$ZIG_DIR/zig${EXE_SUFFIX}"
+          if [ "$ZIG_OS" = "windows" ]; then
+            ZIG_TARBALL="zig-${ZIG_ARCH}-${ZIG_OS}-${ZIG_VERSION}.zip"
+          else
+            ZIG_TARBALL="zig-${ZIG_ARCH}-${ZIG_OS}-${ZIG_VERSION}.tar.xz"
+          fi
+          ZIG_SOURCES=(
+            "https://ziglang.org/download/${ZIG_VERSION}/${ZIG_TARBALL}"
+            "https://pkg.machengine.org/zig/${ZIG_VERSION}/${ZIG_TARBALL}"
+          )
+          fetch_zig() {
+            local url="$1" dest="$2" attempt=1 rc=0 delay=0 max=5
+            while :; do
+              echo "    zig: downloading $url (attempt $attempt/$max)"
+              rc=0
+              curl -fsSL --connect-timeout 20 --max-time 300 -o "$dest" "$url" || rc=$?
+              if [ "$rc" -eq 0 ]; then return 0; fi
+              rm -f "$dest"
+              if [ "$attempt" -ge "$max" ]; then return "$rc"; fi
+              delay=$((2 << (attempt - 1)))
+              echo "warning: zig download attempt $attempt/$max failed (exit $rc); retrying in ${delay}s" >&2
+              sleep "$delay"
+              attempt=$((attempt + 1))
+            done
+          }
+          if [ ! -x "$ZIG_BIN" ]; then
+            mkdir -p "$TOOLS_DIR"
+            USED=""
+            for url in "${ZIG_SOURCES[@]}"; do
+              if fetch_zig "$url" "$TOOLS_DIR/$ZIG_TARBALL"; then
+                USED="$url"
+                break
+              fi
+            done
+            if [ -z "$USED" ]; then
+              echo "::error::failed to download $ZIG_TARBALL from any mirror"
+              exit 1
+            fi
+            if [ "$ZIG_OS" = "windows" ]; then
+              if command -v unzip >/dev/null 2>&1; then
+                unzip -q "$TOOLS_DIR/$ZIG_TARBALL" -d "$TOOLS_DIR"
+              else
+                win_tb="$(cygpath -w "$TOOLS_DIR/$ZIG_TARBALL")"
+                win_td="$(cygpath -w "$TOOLS_DIR")"
+                powershell -NoProfile -Command \
+                  "Expand-Archive -LiteralPath '$win_tb' -DestinationPath '$win_td' -Force"
+              fi
+            else
+              tar -C "$TOOLS_DIR" -xf "$TOOLS_DIR/$ZIG_TARBALL"
+            fi
+            rm -f "$TOOLS_DIR/$ZIG_TARBALL"
+          fi
+          "$ZIG_BIN" version
+          echo "ZIG_BIN=$ZIG_BIN" >> "$GITHUB_ENV"
+
+      - name: Build static libghostty-vt (${{ matrix.rust_target }})
+        env:
+          ZIG_TARGET: ${{ matrix.zig_target }}
+          ZIG_OS: ${{ matrix.zig_os }}
+          ZIG_LIB: ${{ matrix.zig_lib }}
+          ASSET_NAME: ${{ matrix.asset_name }}
+        run: |
+          set -euo pipefail
+          PREFIX_POSIX="$PWD/vt-prefix"
+          rm -rf "$PREFIX_POSIX" dist
+          mkdir -p "$PREFIX_POSIX" dist
+          if [ "$ZIG_OS" = "windows" ]; then
+            PREFIX_ARG="$(cygpath -w "$PREFIX_POSIX")"
+            CACHE_ROOT="/c/mtyx-zig-cache"
+            mkdir -p "$CACHE_ROOT/local" "$CACHE_ROOT/global" || {
+              CACHE_ROOT="$RUNNER_TEMP/mtyx-zig-cache"
+              mkdir -p "$CACHE_ROOT/local" "$CACHE_ROOT/global"
+            }
+            LOCAL_CACHE="$(cygpath -w "$CACHE_ROOT/local")"
+            GLOBAL_CACHE="$(cygpath -w "$CACHE_ROOT/global")"
+            CACHE_ARGS=(--cache-dir "$LOCAL_CACHE" --global-cache-dir "$GLOBAL_CACHE")
+            CACHE_TMP_POSIX="$CACHE_ROOT/local/tmp"
+          else
+            PREFIX_ARG="$PREFIX_POSIX"
+            CACHE_ARGS=()
+            CACHE_TMP_POSIX="$PWD/ghostty/.zig-cache/tmp"
+          fi
+
+          ZIG_ARGS=(
+            build
+            -Demit-lib-vt=true
+            -Demit-xcframework=false
+            -Doptimize=ReleaseFast
+            -Dcpu=baseline
+            "-Dtarget=${ZIG_TARGET}"
+            --prefix "$PREFIX_ARG"
+            ${CACHE_ARGS[@]+"${CACHE_ARGS[@]}"}
+          )
+
+          # Retry once on the known transient Windows Defender configure-phase
+          # tmp scan race (PR #101).
+          attempt=1
+          while :; do
+            log_file="$(mktemp)"
+            rc=0
+            (cd ghostty && "$ZIG_BIN" "${ZIG_ARGS[@]}") >"$log_file" 2>&1 || rc=$?
+            cat "$log_file"
+            if [ "$rc" -eq 0 ]; then
+              rm -f "$log_file"
+              break
+            fi
+            if [ "$attempt" -eq 1 ] && grep -q "unable to read results of configure phase" "$log_file"; then
+              echo "warning: transient zig configure-phase race; clearing $CACHE_TMP_POSIX and retrying once" >&2
+              rm -rf "$CACHE_TMP_POSIX" "$log_file"
+              attempt=2
+              continue
+            fi
+            rm -f "$log_file"
+            exit "$rc"
+          done
+
+          BUILT_LIB="$PREFIX_POSIX/lib/$ZIG_LIB"
+          if [ ! -s "$BUILT_LIB" ]; then
+            echo "::error::expected non-empty static library at $BUILT_LIB"
+            ls -la "$PREFIX_POSIX" "$PREFIX_POSIX/lib" 2>/dev/null || true
+            exit 1
+          fi
+          cp "$BUILT_LIB" "dist/$ASSET_NAME"
+          ls -lh "dist/$ASSET_NAME"
+
+      - name: Generate and verify sha256 sidecar
+        env:
+          ASSET_NAME: ${{ matrix.asset_name }}
+        run: |
+          set -euo pipefail
+          bash scripts/sha256.sh gen "dist/$ASSET_NAME"
+          bash scripts/sha256.sh verify dist
+          cat "dist/$ASSET_NAME.sha256"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: vt-lib-${{ matrix.rust_target }}
+          path: |
+            dist/${{ matrix.asset_name }}
+            dist/${{ matrix.asset_name }}.sha256
+
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/ghostty-vt-')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Verify all 7 target artifacts and sha256 sidecars
+        run: |
+          set -euo pipefail
+          ls -la dist
+          bash scripts/sha256.sh verify dist
+          count="$(ls -1 dist/*.sha256 | wc -l | tr -d ' ')"
+          if [ "$count" -ne 7 ]; then
+            echo "::error::expected 7 .sha256 sidecars in dist/, got $count"
+            exit 1
+          fi
+          echo "=== Verified SHA-256 manifest ==="
+          cat dist/*.sha256
+
+      - name: Publish prebuilt VT libraries release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        with:
+          files: dist/*
+          # Must remain prerelease + make_latest=false so `/releases/latest`
+          # and `mtyx update` / `scripts/install.sh` keep resolving exclusively
+          # to semver `v*` releases.
+          prerelease: true
+          make_latest: false
+          generate_release_notes: false
+          body: |
+            Prebuilt `libghostty-vt` static archives (`-Doptimize=ReleaseFast -Dcpu=baseline`, Zig 0.15.2) for `ghostty-vt-sys` (#238).
+            Each archive is accompanied by a `<asset>.sha256` sidecar verified at build time by `ghostty-vt-sys/build.rs` (#239).

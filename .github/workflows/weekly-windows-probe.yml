@@ -1,11 +1,7 @@
 name: Weekly Windows Probe
 
-# Issue #223: windows-latest runner-image drift broke every PR build for
-# ~10 days (2026-11-27 → Dec 07) while all non-windows legs stayed green;
-# the breakage was only discovered when PR #218 failed (issue #219, fixed
-# by pinning windows-2022 in #220). This probe runs ONLY the windows leg
-# against main every week so the same class of drift is caught by an
-# alarm, not by the next PR.
+# Issue #223: runs the Windows leg against main every week so runner-image
+# drift is caught by an issue-based alarm rather than the next PR.
 
 on:
   schedule:
@@ -23,11 +19,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # The probe follows whatever runner pr-build.yml pins for the windows
-  # leg, so lifting the pin moves the probe with it (issue #223
-  # acceptance: "if the pin is ever lifted, the probe covers the
-  # un-pinned runner too"). runs-on cannot read a step output, so the
-  # pin is resolved in this tiny job first.
+  # Follow whatever runner pr-build.yml pins for the Windows leg.
   resolve-runner:
     runs-on: ubuntu-latest
     outputs:
@@ -41,10 +33,7 @@ jobs:
       - name: Read the windows runner pin from pr-build.yml
         id: pin
         run: |
-          # The matrix include item is `- os: <runner>` followed (within
-          # the same item) by `zig_os: windows`. Print the os captured
-          # when the windows zig_os line is reached.
-          RUNNER=$(awk '/- os:/{os=$3} /zig_os: windows/{print os; exit}' .github/workflows/pr-build.yml)
+          RUNNER=$(awk '/- os:[[:space:]]*windows/{print $3; exit}' .github/workflows/pr-build.yml)
           if [ -z "$RUNNER" ]; then
             echo "::warning::no windows matrix entry found in pr-build.yml; falling back to windows-2022"
             RUNNER=windows-2022
@@ -62,24 +51,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: main
-          submodules: recursive
-
-      - name: Point bindgen at LLVM (Windows)
-        # Same as pr-build.yml's Windows leg — see the comment there for
-        # why LIBCLANG_PATH is the documented override (issue #219).
-        run: |
-          if [ -d "/c/Program Files/LLVM/bin" ]; then
-            echo "LIBCLANG_PATH=C:\\Program Files\\LLVM\\bin" >> "$GITHUB_ENV"
-          else
-            echo "::warning::C:\\Program Files\\LLVM\\bin not found; relying on libclang-sys PATH probing"
-          fi
-
-      - name: Bootstrap (fetch zig 0.15.2)
-        env:
-          MTYX_GHOSTTY_VT_ZIG_CPU: baseline
-        run: |
-          ./scripts/bootstrap.sh
-          echo "ZIG=$GITHUB_WORKSPACE/.tools/zig-x86_64-windows-0.15.2/zig.exe" >> "$GITHUB_ENV"
+          submodules: false
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@f08ac54821369508305fcb9e0121ec6e30ae9ada # 1.97.0

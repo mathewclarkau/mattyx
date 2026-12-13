@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-Builds need zig 0.15.2, a Rust toolchain, and the `ghostty` submodule. `ghostty-vt-sys` compiles `libghostty-vt.a` from that submodule, so an uninitialized submodule fails before the TUI starts.
+Builds need a Rust toolchain (1.97+) and `curl` (or `MTYX_VT_LIB_DIR` pointing at a local prebuilt archive for air-gapped builds). `ghostty-vt-sys/build.rs` downloads and SHA-256-verifies the prebuilt `libghostty-vt` static library automatically and compiles committed FFI bindings — neither Zig, `clang`/`libclang`, nor the `ghostty` submodule is required.
 
 ```bash
 cd mux
