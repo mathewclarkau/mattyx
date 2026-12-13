@@ -1,6 +1,6 @@
 # mtyx
 
-`mtyx` is the Rust TUI multiplexer in this repository. It keeps a tmux-style tree of workspaces, screens, split panes, and tabs, uses Ghostty's VT engine for PTY state, and exposes the same state over a JSON-lines control socket for attach clients and other frontends.
+`mtyx` is the pure-Rust TUI multiplexer in this repository. It keeps a tmux-style tree of workspaces, screens, split panes, and tabs, uses the pure-Rust `mux-vt` VT engine for PTY state, and exposes the same state over a JSON-lines control socket for attach clients and other frontends.
 
 ## Documentation
 
@@ -15,7 +15,7 @@
 
 ## Build
 
-Builds need only a Rust toolchain (1.97+) and `curl` (or `MTYX_VT_LIB_DIR` pointing at a local prebuilt archive for offline builds). `ghostty-vt-sys/build.rs` fetches and SHA-256-verifies the prebuilt `libghostty-vt` static archive automatically and compiles the committed FFI bindings — no Zig, `clang`/`libclang`, or `ghostty` submodule checkout is required.
+Builds require only a Rust toolchain (1.97+) — no Zig, C/C++ compiler, or git submodules:
 
 ```bash
 cd mux

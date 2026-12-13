@@ -2,11 +2,9 @@
 # Builds `mux-tui` (`mtyx`) in release mode using the pinned Rust 1.97
 # toolchain when `rustup` is available (falling back to `cargo` on PATH).
 #
-# Post-#238..#241 (zig-independence): `ghostty-vt-sys/build.rs` downloads and
-# SHA-256-verifies the prebuilt `libghostty-vt` static archive for the target
-# platform (or reads a local copy from `$MTYX_VT_LIB_DIR`), and `bindings.rs`
-# is committed in-tree — neither a Zig toolchain, `clang`/`libclang`, nor a
-# `ghostty/` submodule checkout is required to build from source.
+# `mux-vt` is pure Rust (`alacritty_terminal` + `vte`, `#![forbid(unsafe_code)]`),
+# built directly via Cargo with no external native toolchain or git submodules
+# required to build from source.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

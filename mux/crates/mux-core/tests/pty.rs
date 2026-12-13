@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use ghostty_vt::RenderState;
+use mux_vt::RenderState;
 use mux_core::platform::transport;
 use mux_core::{
     AgentState, AgentStateSource, AttachFrame, DefaultColors, Mux, MuxEvent, PipeTransport, Rgb,
@@ -720,7 +720,7 @@ fn attach_stream_replays_then_streams_without_duplication() {
 
     // The replay reproduces pre-attach content in a fresh terminal.
     let mut mirror =
-        ghostty_vt::Terminal::new(attach.cols, attach.rows, 1000, ghostty_vt::Callbacks::default())
+        mux_vt::Terminal::new(attach.cols, attach.rows, 1000, mux_vt::Callbacks::default())
             .unwrap();
     mirror.vt_write(&attach.replay);
     assert!(mirror.plain_text().unwrap().contains("before-attach"));
@@ -740,8 +740,7 @@ fn attach_stream_replays_then_streams_without_duplication() {
             Ok(AttachFrame::Resized { cols, rows, replay }) => {
                 assert!(!replay.is_empty());
                 mirror =
-                    ghostty_vt::Terminal::new(cols, rows, 1000, ghostty_vt::Callbacks::default())
-                        .unwrap();
+                    mux_vt::Terminal::new(cols, rows, 1000, mux_vt::Callbacks::default()).unwrap();
                 mirror.vt_write(&replay);
             }
             Err(_) => assert!(Instant::now() < deadline, "stream never delivered output"),

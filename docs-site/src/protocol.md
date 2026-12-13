@@ -43,14 +43,14 @@ Responses have this shape:
 
 ## Compatibility Promise
 
-`PROTOCOL_VERSION` (currently **8**) increments on breaking wire changes; additive changes (new commands, new optional request fields, new reply keys, new event kinds) do not bump it. The issue #213 control verbs (`ping`, `reload-config`, `set-window-title`, `clear-window-title`) and their `scroll-changed`/`config-reload-requested`/`window-title-requested` events are additive in exactly this sense: `PROTOCOL_VERSION` stays 8 and the three new `identify` capability keys advertise them. Issue #214's `respawn` verb is additive the same way (`PROTOCOL_VERSION` stays 8; `capabilities["respawn"]` advertises it). Consumers pin by checking `identify`'s `protocol` field and gating optional features on the `capabilities` record rather than on version arithmetic. The golden wire-shape tests in `mux-core/tests/wire_contract.rs` pin the reply shape of the read-only command families so a shape cannot silently drift.
+`PROTOCOL_VERSION` (currently **9**) increments on breaking wire changes; additive changes (new commands, new optional request fields, new reply keys, new event kinds) do not bump it. Protocol 9 (issue #242) cuts over `attach-surface` and `vt-state` replay streams to the pure-Rust `mux-vt` terminal engine so attaching TUI clients and daemons pin the same VT replay grammar. Prior additive extensions — the issue #213 control verbs (`ping`, `reload-config`, `set-window-title`, `clear-window-title`) and their `scroll-changed`/`config-reload-requested`/`window-title-requested` events, and issue #214's `respawn` verb — advertise support via `identify`'s `capabilities` record without bumping `PROTOCOL_VERSION`. Consumers pin by checking `identify`'s `protocol` field and gating optional features on the `capabilities` record rather than on version arithmetic. The golden wire-shape tests in `mux-core/tests/wire_contract.rs` pin the reply shape of the read-only command families so a shape cannot silently drift.
 
-### Protocol Compatibility Matrix (`PROTOCOL_VERSION = 8`)
+### Protocol Compatibility Matrix (`PROTOCOL_VERSION = 9`)
 
 <!-- PROTOCOL_COMPAT_MATRIX_START -->
-| Client \ Daemon | Protocol <= 7 (Legacy) | Protocol 8 (Current) | Protocol 8+ (1.x Additive) |
+| Client \ Daemon | Protocol <= 8 (Legacy) | Protocol 9 (Current) | Protocol 9+ (1.x Additive) |
 | --- | --- | --- | --- |
-| **TUI Attach (`mtyx attach` / `attach-surface`)** | Refused (pre-v7 daemons lack v6 resize-replay + v7 `identify` capabilities; v7 daemons are refused by the v8 client, which requires protocol 8 so heuristic agent-state reports parse on both ends) | Supported | Supported (unknown event/reply fields ignored) |
+| **TUI Attach (`mtyx attach` / `attach-surface`)** | Refused (the v9 client pins protocol 9 so `attach-surface` / `resized` VT replay streams are produced and consumed by the pure-Rust `mux-vt` engine on both ends) | Supported | Supported (unknown event/reply fields ignored) |
 | **CLI Read/Layout Verbs (`list-workspaces`, `read-screen`, `agent-read`, `layout-*`)** | Supported for shared verbs | Supported (`wire_contract.rs` pinned) | Supported (field-additive) |
 | **Confirmed Input (`mtyx send`, default `--confirm`)** | Refused with `legacy_host_receipt_rejected` on pre-v7 daemons (`capabilities["input-ack"]` absent); supported on v7 | Supported (`capabilities["input-ack"] == true`) | Supported |
 | **Unconfirmed Input (`mtyx send --no-confirm`, `write-bytes`)** | Supported | Supported | Supported |
@@ -286,7 +286,7 @@ returns `{"surface": ..., "text": ...}`.
 {"id":10,"ok":true,"data":{"matched":true,"text":"...","elapsed_ms":143}}
 ```
 
-**`new_only` (issue #212, additive).** On a long-lived pane the default scan matches a previous turn's output the instant the verb starts — the stale-scrollback trap. `"new_only": true` (CLI `--new-only`) ignores everything on screen when the call begins and matches only output produced after it: the daemon snapshots the full screen before its first poll and, on every poll, searches the suffix starting at the first row that differs from that snapshot (`mux-core/src/screen_baseline.rs`). Rows that predate the call are never matched; a row rewritten in place (the prompt line the shell echoes a typed command onto, a full-screen app's repaint) is new output from that row down. Scrollback pruning during the wait (libghostty-vt drops whole pages from the top once its byte budget is full) is re-aligned by content, so it never drags stale rows into the scope; anything else that rewrites history (a resize that reflows, a terminal reset, an alternate-screen switch) falls back to the full-screen scan for the rest of the wait. The reply then carries the searched scope in `text` plus the additive key `new_only`:
+**`new_only` (issue #212, additive).** On a long-lived pane the default scan matches a previous turn's output the instant the verb starts — the stale-scrollback trap. `"new_only": true` (CLI `--new-only`) ignores everything on screen when the call begins and matches only output produced after it: the daemon snapshots the full screen before its first poll and, on every poll, searches the suffix starting at the first row that differs from that snapshot (`mux-core/src/screen_baseline.rs`). Rows that predate the call are never matched; a row rewritten in place (the prompt line the shell echoes a typed command onto, a full-screen app's repaint) is new output from that row down. Scrollback eviction during the wait (`mux-vt` evicts oldest rows from the top once its `max_scrollback` line cap is full) is re-aligned by content, so it never drags stale rows into the scope; anything else that rewrites history (a resize that reflows, a terminal reset, an alternate-screen switch) falls back to the full-screen scan for the rest of the wait. The reply then carries the searched scope in `text` plus the additive key `new_only`:
 
 ```json
 {"id":11,"cmd":"wait-for","surface":1,"pattern":"BUILD OK","timeout_ms":30000,"new_only":true}
@@ -317,7 +317,7 @@ The CLI maps `ready:false` to a nonzero exit.
 {"id":12,"ok":false,"error":"agent_not_idle: surface 3 has an agent mid-turn ...; pass --force to read anyway.","code":"agent_not_idle"}
 ```
 
-**Alternate-screen boundary:** when the target app uses the VT alternate screen (full-screen agent UIs), `recent`/`recent-unwrapped` return the same visible viewport as `visible` — ghostty creates the alternate screen with `max_scrollback = 0` (`ghostty/src/terminal/Terminal.zig`), its `PageList::scrollbar()` is viewport-only in that mode, and the ghostty C API only exposes the *active* screen. Paging alt-screen history would require a ghostty VT change (nonzero alternate-screen `max_scrollback` plus a C-API accessor for the non-active screen); mux deliberately stops at that boundary and does not fork ghostty semantics.
+**Alternate-screen boundary:** when the target app uses the VT alternate screen (full-screen agent UIs), `recent`/`recent-unwrapped` return the same visible viewport as `visible` — `mux-vt` creates the alternate screen buffer with zero scrollback history (`history_size == 0`), matching standard VT alternate-screen semantics, and exposes the active screen buffer only.
 
 ### Named agents: `agent-register` and `agent-prompt`
 
@@ -498,11 +498,11 @@ Supported `state` values map as `working` → `working`, `waiting` → `blocked`
 
 `osc7501` is the highest authority tier: an active `working`/`blocked` report rejects every lower tier (`hook`, `socket`, `detected`, `heuristic`). A terminal `done` report remains observable as `done`/`osc7501`, but it releases that authority — a newer lower-tier report is then accepted, replaces the stale terminal report, and advances `state_seq`; a fresh active `osc7501` report re-arms the highest authority. Identical `osc7501` reports are **not** deduplicated: each applied report advances `state_seq` and emits `agent-state-changed`.
 
-The additive `identify` capability `capabilities["osc7501"]` advertises support; the integer `protocol` stays 8. An older remote binary lacking the `osc7501` source parser silently drops `agent-state-changed` events whose `source` is `osc7501` (its event parser requires a parseable source), which is exactly why the capability exists — a peer discovers support without a protocol bump.
+The additive `identify` capability `capabilities["osc7501"]` advertises support without a protocol bump. An older remote binary lacking the `osc7501` source parser silently drops `agent-state-changed` events whose `source` is `osc7501` (its event parser requires a parseable source), which is exactly why the capability exists — a peer discovers support without version arithmetic.
 
 ## Desktop Notifications
 
-mux-core watches every PTY surface's raw output for an OSC 9, OSC 777 (rxvt), or kitty-protocol desktop notification — the same three formats libghostty's own OSC parser recognizes as one unified command (`ghostty_vt::OscParser`, extending libghostty-vt's public C API with two data-extraction kinds this fork added: `GHOSTTY_OSC_DATA_DESKTOP_NOTIFICATION_TITLE_STR`/`..._BODY_STR`, alongside the existing window-title extraction). Detection needs no configuration — any program in the pane can trigger it just by writing the sequence, e.g. `printf '\033]9;Build failed\007'`.
+mux-core watches every PTY surface's raw output for an OSC 9, OSC 777 (rxvt), or kitty-protocol desktop notification via `mux_vt::OscParser` (a standalone pure-Rust streaming OSC parser recognizing all three formats, including base64-encoded and multi-chunk Kitty OSC 99 payloads). Detection needs no configuration — any program in the pane can trigger it just by writing the sequence, e.g. `printf '\033]9;Build failed\007'`.
 
 Each detected notification does two things: emits `report-agent` with `state: "blocked"`, `source: "detected"` (see Agent State above), and broadcasts an `osc-notification` event to subscribers:
 

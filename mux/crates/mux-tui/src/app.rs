@@ -22,7 +22,7 @@ use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use crossterm::ExecutableCommand;
-use ghostty_vt::{KeyEncoder, RenderState, Screen};
+use mux_vt::{KeyEncoder, RenderState, Screen};
 use mux_core::{
     layout_screen_with_zoom, split_for_pane_edge, split_sides, BrowserSource, BrowserStatus, MuxEvent,
     PaneId, Rect, SplitDir, SplitEdge, SurfaceId, SurfaceKind, WorkspaceId,

@@ -11,23 +11,22 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
-use ghostty_vt::{Callbacks, RenderState, Terminal};
 use mux_core::{
     platform::transport, AgentReport, AgentState, AgentStateSource, BrowserFrame, BrowserSource,
     BrowserStatus, DefaultColors, MuxEvent, Rgb, SurfaceId, SurfaceKind,
 };
+use mux_vt::{Callbacks, RenderState, Terminal};
 use serde_json::{json, Value};
 
 use super::tree::{parse_tree, TreeView};
 
 /// Issue #88 bumped the protocol to 7 (input-ACK capability for
 /// confirmed `send`); the attach client itself does not use confirmed
-/// input but pins the shipped-together version. Issue #140 bumped to 8:
-/// `agent-state-changed` now carries the `heuristic` source tier, and
-/// the event parser below REQUIRES a parseable `source` — an older
-/// client would silently drop every heuristic event, so mismatched
-/// peers fail loudly at attach instead.
-const SUPPORTED_PROTOCOL_VERSION: u64 = 8;
+/// input but pins the shipped-together version. Issue #140 bumped to 8
+/// (`heuristic` agent-state source). Issue #242 bumps to 9 for the
+/// pure-Rust `mux-vt` attach replay cutover so mismatched peers fail
+/// loudly at attach instead of replaying across distinct VT engines.
+const SUPPORTED_PROTOCOL_VERSION: u64 = 9;
 #[derive(Clone)]
 struct RemoteBrowserFrame {
     frame: BrowserFrame,
@@ -702,7 +701,7 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::Mutex;
 
-    use ghostty_vt::{Callbacks, Terminal};
+    use mux_vt::{Callbacks, Terminal};
     use serde_json::json;
 
     use super::*;

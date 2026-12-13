@@ -82,7 +82,7 @@ pub use surface::{
 };
 pub use worktree::WorktreeRecord;
 
-pub use ghostty_vt::Rgb;
+pub use mux_vt::Rgb;
 
 pub type SurfaceId = u64;
 pub type PaneId = u64;

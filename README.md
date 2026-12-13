@@ -11,8 +11,8 @@ a terminal environment built for running AI coding agents (Claude Code, Codex, e
 in parallel with git-worktree-style workspace isolation.
 
 The upstream `cmux` app is a macOS-only Swift/AppKit application and isn't portable.
-This repo instead builds on `mux/`, upstream's own cross-platform Rust + Zig backend
-(`cmux` / `mux-tui`), which already reimplements the same session → workspace →
+This repo instead builds on `mux/`, a pure-Rust cross-platform terminal multiplexer
+(`mux-vt` / `mux-core` / `mux-tui`), which implements the session → workspace →
 screen → pane → surface model over a JSON-Lines Unix-socket control protocol. See
 [`PROVENANCE.md`](./PROVENANCE.md) for exactly what was vendored from where, and
 [`UPSTREAM.md`](./UPSTREAM.md) for release↔upstream mapping and the re-sync
@@ -116,8 +116,7 @@ mtyx update --check   # check for a newer release without downloading
 
 #### Prerequisites
 
-- **Rust** (stable 1.97+, via [rustup](https://rustup.rs) or your distro) — builds `mux-core`/`mux-tui`.
-- **`curl`** — standard on Linux, macOS, and Windows; `ghostty-vt-sys/build.rs` uses it on first build to fetch and SHA-256-verify the prebuilt `libghostty-vt` static archive for your target (for air-gapped or vendored builds, set `MTYX_VT_LIB_DIR` to a local directory holding the archive instead). Neither `clang`/`libclang`, `bindgen`, a local Zig toolchain, nor a `ghostty/` submodule checkout is required.
+- **Rust** (stable 1.97+, via [rustup](https://rustup.rs) or your distro) — builds the entire pure-Rust workspace (`mux-vt`, `mux-core`, `mux-cdp`, `mux-tui`). Neither Zig, `clang`/`libclang`, nor any git submodules are required.
 - **Go** is only needed for [remote/SSH workspaces](./mux/docs/getting-started.md#remote-ssh-workspaces) — `mtyx
   ssh <host>` shells out to `go build` on first connection to a given host, to cross-compile the vendored
   `mtyxd-remote` daemon for that host's OS/arch. Everything else builds and runs without Go installed.
@@ -168,12 +167,10 @@ What's missing before this feels like `mtyx` rather than a bare multiplexer:
    / `mtyx claude resume <session-id>`.
 3. ~~Agent-state notifications (OSC 9/99/777 → desktop notification)~~ — done.
    Every pane's raw output is watched for an OSC 9, OSC 777, or kitty-protocol
-   desktop notification (`crates/mux-core/src/notify.rs`); each one sets
-   `agent_state: blocked` (lowest-authority "detected" source — a hook or
-   `report-agent` call still wins) and forwards to the desktop via
-   `notify-send`. Needed extending libghostty-vt's C API by two data-extraction
-   values — see `patches/` — since it could already *detect* this OSC command
-   but not extract its title/body text.
+   desktop notification (`crates/mux-core/src/notify.rs` via `mux_vt::OscParser`);
+   each one sets `agent_state: blocked` (lowest-authority "detected" source — a
+   hook or `report-agent` call still wins) and forwards to the desktop via
+   `notify-send`.
 4. ~~Session persistence across daemon restarts~~ — done. Every session
    (headless or local TUI) debounce-writes a snapshot of its workspace/screen/
    pane layout — split shape+ratios, names, each tab's cwd, active selections —

@@ -1,6 +1,9 @@
 use std::sync::{Arc, Mutex};
 
-use ghostty_vt::{Callbacks, Cell, ColorSpec, Dirty, RenderState, Rgb, Terminal};
+use mux_vt::{
+    Callbacks, Cell, ColorSpec, CursorShape, Dirty, Key, KeyAction, KeyEncoder, KeyInput, Mods,
+    RenderState, Rgb, Screen, Terminal,
+};
 
 fn snapshot_cells(term: &mut Terminal) -> Vec<Vec<Cell>> {
     let mut rs = RenderState::new().unwrap();
@@ -104,9 +107,9 @@ fn default_colors_answer_osc_queries() {
 #[test]
 fn alt_screen_and_modes() {
     let mut term = Terminal::new(80, 24, 0, Callbacks::default()).unwrap();
-    assert_eq!(term.active_screen(), ghostty_vt::Screen::Primary);
+    assert_eq!(term.active_screen(), Screen::Primary);
     term.vt_write(b"\x1b[?1049h");
-    assert_eq!(term.active_screen(), ghostty_vt::Screen::Alternate);
+    assert_eq!(term.active_screen(), Screen::Alternate);
     assert!(!term.mouse_tracking());
     term.vt_write(b"\x1b[?1000h");
     assert!(term.mouse_tracking());
@@ -268,4 +271,137 @@ fn render_state_reports_palette_overrides() {
     assert!(rs.palette_overridden(1));
     assert_eq!(rs.palette_color(1), Rgb { r: 1, g: 2, b: 3 });
     assert!(!rs.palette_overridden(2));
+}
+
+#[test]
+fn max_scrollback_retains_exact_line_count_not_bytes() {
+    // Regression test for the upstream libghostty-vt bug where `max_scrollback = 10_000`
+    // was treated as 10,000 *bytes* (~250 rows) instead of 10,000 lines.
+    let mut term = Terminal::new(80, 4, 10_000, Callbacks::default()).unwrap();
+    for i in 0..10_003 {
+        term.vt_write(format!("row-{i:05}-padding-to-exceed-old-10kb-byte-cap\r\n").as_bytes());
+    }
+    assert_eq!(term.scrollback_rows(), 10_000);
+    let sb = term.scrollbar().unwrap();
+    assert_eq!(sb.total, 10_004);
+    let oldest = term.selection_text_absolute((0, 0), (8, 0)).unwrap();
+    assert_eq!(oldest, "row-00000");
+
+    // Writing one more newline evicts exactly 1 line (`row-00000` -> `row-00001`).
+    term.vt_write(b"row-10003\r\n");
+    assert_eq!(term.scrollback_rows(), 10_000);
+    let oldest = term.selection_text_absolute((0, 0), (8, 0)).unwrap();
+    assert_eq!(oldest, "row-00001");
+}
+
+#[test]
+fn osc7_tracks_live_working_directory_and_decodes_file_urls() {
+    // Regression test for the upstream libghostty-vt `.report_pwd => {}` no-op bug.
+    let mut term = Terminal::new(80, 24, 100, Callbacks::default()).unwrap();
+    assert_eq!(term.pwd(), None);
+
+    // Streaming split across two `vt_write` chunks + percent-encoded space & UTF-8.
+    term.vt_write(b"\x1b]7;file://cachyos/mnt/GAMES_SSD/my%20");
+    assert_eq!(term.pwd(), None);
+    term.vt_write(b"dir/caf%C3%A9\x1b\\");
+    assert_eq!(term.pwd().as_deref(), Some("/mnt/GAMES_SSD/my dir/café"));
+
+    // BEL-terminated update.
+    term.vt_write(b"\x1b]7;file://localhost/tmp/work\x07");
+    assert_eq!(term.pwd().as_deref(), Some("/tmp/work"));
+
+    // Empty OSC 7 clears pwd.
+    term.vt_write(b"\x1b]7;\x07");
+    assert_eq!(term.pwd(), None);
+}
+
+#[test]
+fn resize_to_zero_or_one_column_with_wide_chars_does_not_hang() {
+    let mut term = Terminal::new(10, 4, 100, Callbacks::default()).unwrap();
+    term.vt_write("世界你好".as_bytes());
+    term.resize(0, 0, 8, 16).unwrap();
+    assert_eq!(term.cols(), 1);
+    assert_eq!(term.rows(), 1);
+    let rows = snapshot_cells(&mut term);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].len(), 1);
+}
+
+#[test]
+fn sync_output_mode_2026_buffers_until_esu_or_replay() {
+    let mut term = Terminal::new(20, 3, 100, Callbacks::default()).unwrap();
+    term.vt_write(b"before");
+    assert_eq!(term.plain_text().unwrap(), "before");
+
+    // Begin synchronized update (`?2026h`): frame mutations stay buffered.
+    term.vt_write(b"\x1b[?2026h\r\x1b[Kpartial-frame");
+    assert!(term.mode(2026, false));
+    assert_eq!(term.plain_text().unwrap(), "before");
+
+    // End synchronized update (`?2026l`): frame applies atomically.
+    term.vt_write(b"\r\x1b[Kfinal-frame\x1b[?2026l");
+    assert!(!term.mode(2026, false));
+    assert_eq!(term.plain_text().unwrap(), "final-frame");
+}
+
+#[test]
+fn vt_replay_round_trips_scrollback_styles_modes_pwd_and_cursor() {
+    let mut src = Terminal::new(12, 4, 200, Callbacks::default()).unwrap();
+    src.vt_write(b"\x1b]2;replay title\x07");
+    src.vt_write(b"\x1b]7;file://host/home/matt/my%20project\x07");
+    src.vt_write(b"\x1b]4;2;rgb:11/22/33\x07");
+    for i in 0..8 {
+        src.vt_write(format!("hist-{i:02}\r\n").as_bytes());
+    }
+    // Soft-wrapped line (15 chars on 12 cols) + styled blink/palette/RGB + erased bg suffix.
+    src.vt_write(b"0123456789abcde\r\n");
+    src.vt_write(b"\x1b[1;5;38;5;196;48;2;4;5;6mX \x1b[0m\x1b[48;5;100m\x1b[K");
+    // Enable Kitty keyboard flags (1 | 8 = 9), bracketed paste, SGR mouse, bar cursor, move cursor.
+    src.vt_write(b"\x1b[>9u\x1b[?2004h\x1b[?1002h\x1b[?1006h\x1b[6 q\x1b[2;4H");
+
+    let replay = src.vt_replay().unwrap();
+
+    let mut dst = Terminal::new(12, 4, 200, Callbacks::default()).unwrap();
+    dst.vt_write(&replay);
+
+    assert_eq!(dst.plain_text().unwrap(), src.plain_text().unwrap());
+    assert_eq!(dst.plain_text_unwrapped().unwrap(), src.plain_text_unwrapped().unwrap());
+    assert_eq!(dst.scrollback_rows(), src.scrollback_rows());
+    assert_eq!(dst.title(), src.title());
+    assert_eq!(dst.pwd(), src.pwd());
+    assert!(dst.mode(2004, false));
+    assert!(dst.mode(1002, false));
+    assert!(dst.mode(1006, false));
+
+    let src_cells = snapshot_cells(&mut src);
+    let dst_cells = snapshot_cells(&mut dst);
+    for (r, (s_row, d_row)) in src_cells.iter().zip(dst_cells.iter()).enumerate() {
+        for (c, (sc, dc)) in s_row.iter().zip(d_row.iter()).enumerate() {
+            assert_eq!(sc.text, dc.text, "text mismatch at ({r}, {c})");
+            assert_eq!(sc.fg, dc.fg, "fg mismatch at ({r}, {c})");
+            assert_eq!(sc.bg, dc.bg, "bg mismatch at ({r}, {c})");
+            assert_eq!(sc.bold, dc.bold, "bold mismatch at ({r}, {c})");
+            assert_eq!(sc.blink, dc.blink, "blink mismatch at ({r}, {c})");
+        }
+    }
+
+    let mut rs = RenderState::new().unwrap();
+    rs.update(&mut dst).unwrap();
+    assert!(rs.palette_overridden(2));
+    assert_eq!(rs.palette_color(2), Rgb { r: 0x11, g: 0x22, b: 0x33 });
+    let cur = rs.cursor().expect("cursor visible");
+    assert_eq!((cur.x, cur.y), (3, 1));
+    assert_eq!(cur.shape, CursorShape::Bar);
+    assert!(!cur.blinking);
+
+    // Kitty keyboard state also survived `vt_replay` (`Shift+Enter` -> `\x1b[13;2u`).
+    let mut enc = KeyEncoder::new().unwrap();
+    enc.sync_from_terminal(&dst);
+    let mut encoded = Vec::new();
+    enc.encode(
+        &KeyInput { key: Key::Enter, mods: Mods::SHIFT, action: Some(KeyAction::Press), ..Default::default() },
+        &mut encoded,
+    )
+    .unwrap();
+    assert_eq!(encoded, b"\x1b[13;2u");
 }

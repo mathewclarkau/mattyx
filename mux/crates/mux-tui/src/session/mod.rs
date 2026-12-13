@@ -19,7 +19,7 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 
-use ghostty_vt::{RenderState, Terminal};
+use mux_vt::{RenderState, Terminal};
 use mux_core::{
     BrowserFrame, BrowserStatus, DefaultColors, Mux, MuxEvent, PaneId, ScreenId, SplitDir, Surface,
     SurfaceId, SurfaceKind, WorkspaceId,
@@ -487,14 +487,14 @@ impl SurfaceHandle {
         }
     }
 
-    pub fn snapshot(&self, rs: &mut RenderState) -> ghostty_vt::Result<()> {
+    pub fn snapshot(&self, rs: &mut RenderState) -> mux_vt::Result<()> {
         match self {
             SurfaceHandle::Local(surface) => surface.snapshot(rs),
             SurfaceHandle::Remote(surface, _) if surface.kind == SurfaceKind::Pty => {
                 rs.update(&mut surface.term.lock().unwrap())
             }
             SurfaceHandle::Remote(_, _) | SurfaceHandle::RemoteBrowserUnsupported => {
-                Err(ghostty_vt::Error::InvalidValue)
+                Err(mux_vt::Error::InvalidValue)
             }
         }
     }

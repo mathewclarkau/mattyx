@@ -613,6 +613,19 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn pipe_surfaces_open_no_kernel_pty() {
+        // Isolate `/proc/self/fd` from sibling tests opening/closing real PTYs
+        // concurrently in the multi-threaded unit-test runner.
+        if std::env::var_os("MTYX_ISOLATED_FD_CHECK").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .env("MTYX_ISOLATED_FD_CHECK", "1")
+                .args(["--exact", "pipe_pty::tests::pipe_surfaces_open_no_kernel_pty"])
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "isolated /proc/self/fd check failed");
+            return;
+        }
+
         fn kernel_ptys() -> usize {
             std::fs::read_dir("/proc/self/fd")
                 .into_iter()

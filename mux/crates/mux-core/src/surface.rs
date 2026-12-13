@@ -1,6 +1,6 @@
 //! Surface runtime: one tab inside a pane.
 //!
-//! A surface is either a PTY backed by libghostty-vt state or a local CDP
+//! A surface is either a PTY backed by `mux-vt` terminal state or a local CDP
 //! browser surface. PTY-only methods stay available for existing callers;
 //! browser-aware frontends should branch on [`SurfaceKind`] before using
 //! VT operations.
@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use ghostty_vt::{Callbacks, RenderState, Rgb, Terminal};
+use mux_vt::{Callbacks, RenderState, Rgb, Terminal};
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 
 use anyhow::Context;
@@ -1092,9 +1092,9 @@ impl Surface {
 
     /// Snapshot the terminal into `rs` (holds the terminal lock only for
     /// the duration of the update).
-    pub fn snapshot(&self, rs: &mut RenderState) -> ghostty_vt::Result<()> {
+    pub fn snapshot(&self, rs: &mut RenderState) -> mux_vt::Result<()> {
         let Some(pty) = self.as_pty() else {
-            return Err(ghostty_vt::Error::InvalidValue);
+            return Err(mux_vt::Error::InvalidValue);
         };
         rs.update(&mut pty.term.lock().unwrap())
     }
@@ -1308,9 +1308,9 @@ impl Surface {
     }
 
     /// Attach to a PTY surface: a VT replay plus a live byte stream.
-    pub fn attach_stream(&self) -> ghostty_vt::Result<AttachStream> {
+    pub fn attach_stream(&self) -> mux_vt::Result<AttachStream> {
         let Some(pty) = self.as_pty() else {
-            return Err(ghostty_vt::Error::InvalidValue);
+            return Err(mux_vt::Error::InvalidValue);
         };
         let mut term = pty.term.lock().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();

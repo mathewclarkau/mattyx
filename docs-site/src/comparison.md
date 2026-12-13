@@ -8,7 +8,7 @@ Every multiplexer makes trade-offs. This page compares **`mtyx`** (`mattyx`) aga
 | --- | --- | --- | --- | --- | --- |
 | **Primary UI** | Terminal TUI + headless daemon | Terminal TUI + daemon | Terminal TUI + daemon | Terminal TUI | Native macOS Swift/AppKit GUI |
 | **OS Support** | Linux, macOS (`arm64` + `x86_64`), Windows (ConPTY) | Linux, macOS, BSD (WSL on Windows) | Linux, macOS, Windows | macOS, Linux | macOS only |
-| **Terminal Emulation Engine** | `libghostty-vt` (Zig, SIMD-accelerated) | Built-in C VT parser | `alacritty_terminal` / built-in | Built-in VT | `libghostty` (native Metal/AppKit) |
+| **Terminal Emulation Engine** | `mux-vt` (pure Rust, `alacritty_terminal` + `vte`, `#![forbid(unsafe_code)]`) | Built-in C VT parser | `alacritty_terminal` / built-in | Built-in VT | `libghostty` (native Metal/AppKit) |
 | **First-Class Agent Verbs** (`agent start/prompt/wait/read/list`) | **Yes** — built into CLI & JSON-Lines socket | No (raw `send-keys` / `capture-pane`) | No (raw `write-chars` / `dump-screen`) | Partial (workspace/pane + state wait) | Partial (macOS GUI + socket) |
 | **Receipted Input (`input-ack`)** | **Yes** (default on `mtyx send`; waits for PTY echo/advance) | No (`send-keys` is fire-and-forget) | No (`write-chars` is fire-and-forget) | No | No |
 | **Blocked-Send & Busy-Read Guards** | **Yes** (`agent_blocked` refuses writes into approval modals; `agent_not_idle` refuses mid-turn reads) | No | No | No | No |

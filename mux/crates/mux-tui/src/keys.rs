@@ -1,8 +1,7 @@
-//! crossterm key events → ghostty key encoder inputs.
+//! crossterm key events → `mux-vt` key encoder inputs.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use ghostty_vt::sys;
-use ghostty_vt::{KeyAction, KeyInput, Mods};
+use mux_vt::{Key, KeyAction, KeyInput, Mods};
 
 pub fn mods_from(m: KeyModifiers) -> Mods {
     let mut mods = Mods::default();
@@ -21,57 +20,57 @@ pub fn mods_from(m: KeyModifiers) -> Mods {
     mods
 }
 
-fn physical_key_for_char(c: char) -> sys::GhosttyKey {
+fn physical_key_for_char(c: char) -> Key {
     match c.to_ascii_lowercase() {
-        'a' => sys::GHOSTTY_KEY_A,
-        'b' => sys::GHOSTTY_KEY_B,
-        'c' => sys::GHOSTTY_KEY_C,
-        'd' => sys::GHOSTTY_KEY_D,
-        'e' => sys::GHOSTTY_KEY_E,
-        'f' => sys::GHOSTTY_KEY_F,
-        'g' => sys::GHOSTTY_KEY_G,
-        'h' => sys::GHOSTTY_KEY_H,
-        'i' => sys::GHOSTTY_KEY_I,
-        'j' => sys::GHOSTTY_KEY_J,
-        'k' => sys::GHOSTTY_KEY_K,
-        'l' => sys::GHOSTTY_KEY_L,
-        'm' => sys::GHOSTTY_KEY_M,
-        'n' => sys::GHOSTTY_KEY_N,
-        'o' => sys::GHOSTTY_KEY_O,
-        'p' => sys::GHOSTTY_KEY_P,
-        'q' => sys::GHOSTTY_KEY_Q,
-        'r' => sys::GHOSTTY_KEY_R,
-        's' => sys::GHOSTTY_KEY_S,
-        't' => sys::GHOSTTY_KEY_T,
-        'u' => sys::GHOSTTY_KEY_U,
-        'v' => sys::GHOSTTY_KEY_V,
-        'w' => sys::GHOSTTY_KEY_W,
-        'x' => sys::GHOSTTY_KEY_X,
-        'y' => sys::GHOSTTY_KEY_Y,
-        'z' => sys::GHOSTTY_KEY_Z,
-        '0' => sys::GHOSTTY_KEY_DIGIT_0,
-        '1' => sys::GHOSTTY_KEY_DIGIT_1,
-        '2' => sys::GHOSTTY_KEY_DIGIT_2,
-        '3' => sys::GHOSTTY_KEY_DIGIT_3,
-        '4' => sys::GHOSTTY_KEY_DIGIT_4,
-        '5' => sys::GHOSTTY_KEY_DIGIT_5,
-        '6' => sys::GHOSTTY_KEY_DIGIT_6,
-        '7' => sys::GHOSTTY_KEY_DIGIT_7,
-        '8' => sys::GHOSTTY_KEY_DIGIT_8,
-        '9' => sys::GHOSTTY_KEY_DIGIT_9,
-        ' ' => sys::GHOSTTY_KEY_SPACE,
-        '`' => sys::GHOSTTY_KEY_BACKQUOTE,
-        '\\' => sys::GHOSTTY_KEY_BACKSLASH,
-        '[' => sys::GHOSTTY_KEY_BRACKET_LEFT,
-        ']' => sys::GHOSTTY_KEY_BRACKET_RIGHT,
-        ',' => sys::GHOSTTY_KEY_COMMA,
-        '=' => sys::GHOSTTY_KEY_EQUAL,
-        '-' => sys::GHOSTTY_KEY_MINUS,
-        '.' => sys::GHOSTTY_KEY_PERIOD,
-        '\'' => sys::GHOSTTY_KEY_QUOTE,
-        ';' => sys::GHOSTTY_KEY_SEMICOLON,
-        '/' => sys::GHOSTTY_KEY_SLASH,
-        _ => sys::GHOSTTY_KEY_UNIDENTIFIED,
+        'a' => Key::A,
+        'b' => Key::B,
+        'c' => Key::C,
+        'd' => Key::D,
+        'e' => Key::E,
+        'f' => Key::FKeyChar,
+        'g' => Key::G,
+        'h' => Key::H,
+        'i' => Key::I,
+        'j' => Key::J,
+        'k' => Key::K,
+        'l' => Key::L,
+        'm' => Key::M,
+        'n' => Key::N,
+        'o' => Key::O,
+        'p' => Key::P,
+        'q' => Key::Q,
+        'r' => Key::R,
+        's' => Key::S,
+        't' => Key::T,
+        'u' => Key::U,
+        'v' => Key::V,
+        'w' => Key::W,
+        'x' => Key::X,
+        'y' => Key::Y,
+        'z' => Key::Z,
+        '0' => Key::Digit0,
+        '1' => Key::Digit1,
+        '2' => Key::Digit2,
+        '3' => Key::Digit3,
+        '4' => Key::Digit4,
+        '5' => Key::Digit5,
+        '6' => Key::Digit6,
+        '7' => Key::Digit7,
+        '8' => Key::Digit8,
+        '9' => Key::Digit9,
+        ' ' => Key::Space,
+        '`' => Key::Backquote,
+        '\\' => Key::Backslash,
+        '[' => Key::BracketLeft,
+        ']' => Key::BracketRight,
+        ',' => Key::Comma,
+        '=' => Key::Equal,
+        '-' => Key::Minus,
+        '.' => Key::Period,
+        '\'' => Key::Quote,
+        ';' => Key::Semicolon,
+        '/' => Key::Slash,
+        _ => Key::Unidentified,
     }
 }
 
@@ -103,26 +102,26 @@ pub fn key_input_from(event: &KeyEvent) -> Option<KeyInput> {
                 }
             }
         }
-        KeyCode::Enter => input.key = sys::GHOSTTY_KEY_ENTER,
-        KeyCode::Tab => input.key = sys::GHOSTTY_KEY_TAB,
+        KeyCode::Enter => input.key = Key::Enter,
+        KeyCode::Tab => input.key = Key::Tab,
         KeyCode::BackTab => {
-            input.key = sys::GHOSTTY_KEY_TAB;
+            input.key = Key::Tab;
             input.mods = input.mods | Mods::SHIFT;
         }
-        KeyCode::Backspace => input.key = sys::GHOSTTY_KEY_BACKSPACE,
-        KeyCode::Esc => input.key = sys::GHOSTTY_KEY_ESCAPE,
-        KeyCode::Left => input.key = sys::GHOSTTY_KEY_ARROW_LEFT,
-        KeyCode::Right => input.key = sys::GHOSTTY_KEY_ARROW_RIGHT,
-        KeyCode::Up => input.key = sys::GHOSTTY_KEY_ARROW_UP,
-        KeyCode::Down => input.key = sys::GHOSTTY_KEY_ARROW_DOWN,
-        KeyCode::Home => input.key = sys::GHOSTTY_KEY_HOME,
-        KeyCode::End => input.key = sys::GHOSTTY_KEY_END,
-        KeyCode::PageUp => input.key = sys::GHOSTTY_KEY_PAGE_UP,
-        KeyCode::PageDown => input.key = sys::GHOSTTY_KEY_PAGE_DOWN,
-        KeyCode::Insert => input.key = sys::GHOSTTY_KEY_INSERT,
-        KeyCode::Delete => input.key = sys::GHOSTTY_KEY_DELETE,
+        KeyCode::Backspace => input.key = Key::Backspace,
+        KeyCode::Esc => input.key = Key::Escape,
+        KeyCode::Left => input.key = Key::ArrowLeft,
+        KeyCode::Right => input.key = Key::ArrowRight,
+        KeyCode::Up => input.key = Key::ArrowUp,
+        KeyCode::Down => input.key = Key::ArrowDown,
+        KeyCode::Home => input.key = Key::Home,
+        KeyCode::End => input.key = Key::End,
+        KeyCode::PageUp => input.key = Key::PageUp,
+        KeyCode::PageDown => input.key = Key::PageDown,
+        KeyCode::Insert => input.key = Key::Insert,
+        KeyCode::Delete => input.key = Key::Delete,
         KeyCode::F(n @ 1..=20) => {
-            input.key = sys::GHOSTTY_KEY_F1 + (n as sys::GhosttyKey - 1);
+            input.key = Key::F(n);
         }
         _ => return None,
     }
@@ -171,7 +170,7 @@ mod tests {
 
     #[test]
     fn test_mods_from_unmapped_modifiers() {
-        // Hyper or Meta should not map to Shift, Ctrl, Alt, or Super in ghostty Mods
+        // Hyper or Meta should not map to Shift, Ctrl, Alt, or Super in Mods
         let hyper_mods = mods_from(KeyModifiers::HYPER);
         assert_eq!(hyper_mods, Mods::default());
 
@@ -191,7 +190,7 @@ mod tests {
     fn test_key_input_from_char_press_and_repeat() {
         let event = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE);
         let input = key_input_from(&event).unwrap();
-        assert_eq!(input.key, sys::GHOSTTY_KEY_A);
+        assert_eq!(input.key, Key::A);
         assert_eq!(input.utf8, "a");
         assert_eq!(input.unshifted_codepoint, 'a' as u32);
         assert_eq!(input.action, Some(KeyAction::Press));
@@ -206,7 +205,7 @@ mod tests {
     fn test_key_input_from_char_with_shift() {
         let event = KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT);
         let input = key_input_from(&event).unwrap();
-        assert_eq!(input.key, sys::GHOSTTY_KEY_A);
+        assert_eq!(input.key, Key::A);
         assert_eq!(input.utf8, "A");
         assert_eq!(input.unshifted_codepoint, 'a' as u32);
         assert_eq!(input.mods, Mods::SHIFT);
@@ -217,7 +216,7 @@ mod tests {
     fn test_key_input_from_char_with_ctrl() {
         let event = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
         let input = key_input_from(&event).unwrap();
-        assert_eq!(input.key, sys::GHOSTTY_KEY_C);
+        assert_eq!(input.key, Key::C);
         // Under Ctrl, utf8 is kept empty because the key encoder derives Ctrl byte sequence
         assert_eq!(input.utf8, "");
         assert_eq!(input.mods, Mods::CTRL);
@@ -226,34 +225,35 @@ mod tests {
     #[test]
     fn test_key_input_from_special_keys() {
         let enter = key_input_from(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)).unwrap();
-        assert_eq!(enter.key, sys::GHOSTTY_KEY_ENTER);
+        assert_eq!(enter.key, Key::Enter);
 
         let tab = key_input_from(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
-        assert_eq!(tab.key, sys::GHOSTTY_KEY_TAB);
+        assert_eq!(tab.key, Key::Tab);
 
         let backtab = key_input_from(&KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE)).unwrap();
-        assert_eq!(backtab.key, sys::GHOSTTY_KEY_TAB);
+        assert_eq!(backtab.key, Key::Tab);
         assert_eq!(backtab.mods, Mods::SHIFT);
 
         let bs = key_input_from(&KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)).unwrap();
-        assert_eq!(bs.key, sys::GHOSTTY_KEY_BACKSPACE);
+        assert_eq!(bs.key, Key::Backspace);
 
         let esc = key_input_from(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
-        assert_eq!(esc.key, sys::GHOSTTY_KEY_ESCAPE);
+        assert_eq!(esc.key, Key::Escape);
     }
 
     #[test]
     fn test_key_input_from_function_keys() {
         let f1 = key_input_from(&KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE)).unwrap();
-        assert_eq!(f1.key, sys::GHOSTTY_KEY_F1);
+        assert_eq!(f1.key, Key::F(1));
 
         let f12 = key_input_from(&KeyEvent::new(KeyCode::F(12), KeyModifiers::NONE)).unwrap();
-        assert_eq!(f12.key, sys::GHOSTTY_KEY_F1 + 11);
+        assert_eq!(f12.key, Key::F(12));
     }
 
     #[test]
     fn test_key_input_from_unsupported_key_returns_none() {
-        let event = KeyEvent::new(KeyCode::Media(crossterm::event::MediaKeyCode::Play), KeyModifiers::NONE);
+        let event =
+            KeyEvent::new(KeyCode::Media(crossterm::event::MediaKeyCode::Play), KeyModifiers::NONE);
         assert!(key_input_from(&event).is_none());
     }
 }

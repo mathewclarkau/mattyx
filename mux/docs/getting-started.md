@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-Builds need a Rust toolchain (1.97+) and `curl` (or `MTYX_VT_LIB_DIR` pointing at a local prebuilt archive for air-gapped builds). `ghostty-vt-sys/build.rs` downloads and SHA-256-verifies the prebuilt `libghostty-vt` static library automatically and compiles committed FFI bindings — neither Zig, `clang`/`libclang`, nor the `ghostty` submodule is required.
+Builds require only a Rust toolchain (1.97+) — no Zig, C/C++ compiler, or git submodules:
 
 ```bash
 cd mux
@@ -39,7 +39,7 @@ cd mux
 cargo run -p mux-tui -- attach --session agents
 ```
 
-Detach from an attached TUI with prefix `d`. With default keys, that is `Ctrl-b d`. The server keeps running, and another `attach` (or a plain `mtyx --session <name>`) reconnects to the same tree. PTY tabs attach with a Ghostty VT-state replay followed by a live output stream. `--headless` is still the foreground-server form used by scripts, systemd, and the daemon child that a normal `mtyx` start launches.
+Detach from an attached TUI with prefix `d`. With default keys, that is `Ctrl-b d`. The server keeps running, and another `attach` (or a plain `mtyx --session <name>`) reconnects to the same tree. PTY tabs attach with a `mux-vt` VT-state replay followed by a live output stream. `--headless` is still the foreground-server form used by scripts, systemd, and the daemon child that a normal `mtyx` start launches.
 
 ### SSH and remote attach with local config
 

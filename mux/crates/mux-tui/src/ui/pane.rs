@@ -2,11 +2,11 @@
 //! border row doubles as the tab bar (always visible, with overflow
 //! scrolling), the scrollbar is either a dedicated column inside the box
 //! or overlays the right border, and the interior is the terminal content
-//! from the ghostty render state (with selection highlight). The active
+//! from the `mux-vt` render state (with selection highlight). The active
 //! pane's border is highlighted — this is also where flashing
 //! notifications will hook in later.
 
-use ghostty_vt::{Cell as VtCell, ColorSpec, RenderState, Rgb};
+use mux_vt::{Cell as VtCell, ColorSpec, RenderState, Rgb};
 use mux_core::{BrowserStatus, Rect, SurfaceKind};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::Frame;

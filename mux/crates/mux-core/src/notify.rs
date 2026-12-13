@@ -1,16 +1,16 @@
 //! Watches raw pty output for OSC desktop-notification sequences (OSC 9,
 //! OSC 777, and the kitty notification protocol all parse into the same
-//! command via `ghostty_vt::OscParser`), independent of and in parallel
+//! command via `mux_vt::OscParser`), independent of and in parallel
 //! with the authoritative VT parser in [`crate::surface`].
 //!
 //! This is a best-effort side channel, not a second terminal parser: it
 //! only tracks enough state to recognize an OSC sequence's start (`ESC ]`)
 //! and end (`BEL` or `ST`), and hands everything in between to
-//! libghostty-vt's own OSC parser. A missed edge case here can't corrupt
+//! `mux-vt`'s standalone OSC parser. A missed edge case here can't corrupt
 //! or desync actual terminal rendering, since that's driven entirely by
 //! the separate `term.vt_write()` call on the same bytes.
 
-use ghostty_vt::OscParser;
+use mux_vt::OscParser;
 
 /// Issue #92: per-pane cap on stored notification records. The ring is a
 /// bounded FIFO: once it holds [`NOTIFICATION_RING_CAPACITY`] records, each
