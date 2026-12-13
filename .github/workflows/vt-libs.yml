@@ -204,7 +204,7 @@ jobs:
             -Dcpu=baseline
             "-Dtarget=${ZIG_TARGET}"
             --prefix "$PREFIX_ARG"
-            "${CACHE_ARGS[@]}"
+            ${CACHE_ARGS[@]+"${CACHE_ARGS[@]}"}
           )
 
           # Retry once on the known transient Windows Defender configure-phase
