@@ -1,4 +1,4 @@
-//! Frame drawing: sidebar, panes (border box with tab bar, ghostty
+//! Frame drawing: sidebar, panes (border box with tab bar, mux-vt
 //! render state, and scrollbar), status bar, and overlays (context menu,
 //! rename prompt). Every renderer that draws something interactive also
 //! pushes a [`Hit`] so clicks always match what is on screen.

@@ -116,7 +116,8 @@
 //! `reload-config` emits [`MuxEvent::ConfigReloadRequested`]; the title
 //! verbs emit [`MuxEvent::WindowTitleRequested`]; PTY viewport moves
 //! emit [`MuxEvent::ScrollChanged`] on `subscribe` streams. All three
-//! events are additive, so `PROTOCOL_VERSION` stays 8; peers discover
+//! events are additive (introduced in protocol 8 without a bump; current
+//! `PROTOCOL_VERSION` is 9); peers discover
 //! the verbs through the `identify` capability keys `reload-config`,
 //! `window-title` and `scroll-changed`.
 
@@ -990,13 +991,10 @@ enum Command {
     /// Alternate-screen boundary: when the target app uses the VT
     /// alternate screen (full-screen agent UIs), `recent`/
     /// `recent-unwrapped` return the same visible viewport as `visible`
-    /// — the ghostty alternate screen is created with
-    /// `max_scrollback = 0` (ghostty/src/terminal/Terminal.zig:2994) and
-    /// its `PageList::scrollbar()` is viewport-only (PageList.zig:2989),
-    /// and the ghostty C API only exposes the active screen. Paging
-    /// alt-screen history needs a ghostty VT change (nonzero alt
-    /// `max_scrollback` + a non-active-screen accessor); mux deliberately
-    /// stops at that boundary.
+    /// — `mux-vt` / `alacritty_terminal` allocates the alternate screen
+    /// with zero scrollback history (`history_size == 0`) and only
+    /// exposes the active screen's history; mux deliberately stops at
+    /// that boundary.
     AgentRead {
         target: String,
         #[serde(default)]

@@ -1,7 +1,7 @@
 //! mtyx: a tmux-like terminal multiplexer TUI.
 //!
 //! Runs the mux core (workspaces → split panes → tabs on real PTYs,
-//! terminal state from libghostty-vt) with a Ratatui frontend, and always
+//! terminal state from mux-vt) with a Ratatui frontend, and always
 //! exposes the JSON control socket so external frontends can attach.
 //! A normal `mtyx` start spawns a detached headless daemon (or reuses a
 //! live one) and attaches the TUI as a client, so prefix `d` detaches
@@ -166,7 +166,7 @@ fn install_signal_handlers() {
 }
 
 const USAGE_PRE: &str = "\
-mtyx - terminal multiplexer backed by libghostty-vt
+mtyx - pure-Rust agent-aware terminal multiplexer
 
 USAGE:
   mtyx [OPTIONS]           Start a session daemon and attach the TUI (or attach if live)

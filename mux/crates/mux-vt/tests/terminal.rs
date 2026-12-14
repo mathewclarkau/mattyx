@@ -405,3 +405,474 @@ fn vt_replay_round_trips_scrollback_styles_modes_pwd_and_cursor() {
     .unwrap();
     assert_eq!(encoded, b"\x1b[13;2u");
 }
+
+fn new_pty_capture_terminal(
+    cols: u16,
+    rows: u16,
+    scrollback: usize,
+) -> (Terminal, Arc<Mutex<Vec<u8>>>) {
+    let pty_out: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+    let po = pty_out.clone();
+    let callbacks = Callbacks {
+        on_pty_write: Some(Box::new(move |bytes| po.lock().unwrap().extend_from_slice(bytes))),
+        on_title_changed: None,
+        on_bell: None,
+    };
+    let term = Terminal::new(cols, rows, scrollback, callbacks).unwrap();
+    (term, pty_out)
+}
+
+fn take_pty_out(pty_out: &Arc<Mutex<Vec<u8>>>) -> Vec<u8> {
+    let mut guard = pty_out.lock().unwrap();
+    std::mem::take(&mut *guard)
+}
+
+#[test]
+fn vt_replay_does_not_mutate_active_sync_mode_2026() {
+    let mut src = Terminal::new(20, 3, 100, Callbacks::default()).unwrap();
+    src.vt_write(b"before");
+    src.vt_write(b"\x1b[?2026h\r\x1b[Kpartial-frame");
+
+    assert!(src.mode(2026, false));
+    assert_eq!(src.plain_text().unwrap(), "before");
+
+    let replay = src.vt_replay().unwrap();
+
+    // `vt_replay` must not commit the buffered partial frame or clear `?2026`.
+    assert!(src.mode(2026, false));
+    assert_eq!(src.plain_text().unwrap(), "before");
+
+    let mut dst = Terminal::new(20, 3, 100, Callbacks::default()).unwrap();
+    dst.vt_write(&replay);
+    assert!(!dst.mode(2026, false));
+    assert_eq!(dst.plain_text().unwrap(), "before");
+
+    src.vt_write(b"\r\x1b[Kfinal-frame\x1b[?2026l");
+    assert!(!src.mode(2026, false));
+    assert_eq!(src.plain_text().unwrap(), "final-frame");
+}
+
+#[test]
+fn deccolm_is_gated_by_dec_mode_40() {
+    let (mut term, pty_out) = new_pty_capture_terminal(20, 5, 100);
+
+    // Without `?40h`, `?3h` and `?3l` must be complete no-ops preserving text,
+    // scroll region, and cursor position.
+    term.vt_write(b"keep-me\x1b[2;4r\x1b[3;5H");
+    term.vt_write(b"\x1b[?3h\x1b[?3l");
+
+    assert!(!term.mode(40, false));
+    assert!(!term.mode(3, false));
+    assert_eq!(term.plain_text().unwrap(), "keep-me");
+
+    // Cursor position remained (3, 5) (1-based).
+    let _ = take_pty_out(&pty_out);
+    term.vt_write(b"\x1b[6n");
+    assert_eq!(take_pty_out(&pty_out), b"\x1b[3;5R");
+
+    // Scroll region `[2;4r` remained intact (with DECOM, row 1 maps to screen row 2).
+    term.vt_write(b"\x1b[?6h\x1b[1;1H\x1b[?6l\x1b[6n");
+    assert_eq!(take_pty_out(&pty_out), b"\x1b[2;1R");
+
+    // DECRPM reports both ?40 and ?3 as reset (`2`).
+    term.vt_write(b"\x1b[?40$p\x1b[?3$p");
+    assert_eq!(take_pty_out(&pty_out), b"\x1b[?40;2$y\x1b[?3;2$y");
+
+    // Enable mode 40 (`?40h`) and trigger DECCOLM (`?3h`): clears grid, resets
+    // scroll region to full height, and homes cursor to `(0, 0)` while keeping
+    // logical pane width owned by Mux/Resize.
+    term.vt_write(b"\x1b[?40h\x1b[?3h");
+    assert!(term.mode(40, false));
+    assert!(term.mode(3, false));
+    assert_eq!(term.cols(), 20);
+    assert_eq!(term.plain_text().unwrap(), "");
+
+    let _ = take_pty_out(&pty_out);
+    term.vt_write(b"\x1b[6n");
+    assert_eq!(take_pty_out(&pty_out), b"\x1b[1;1R");
+
+    term.vt_write(b"\x1b[?40$p\x1b[?3$p");
+    assert_eq!(take_pty_out(&pty_out), b"\x1b[?40;1$y\x1b[?3;1$y");
+
+    // Scroll region was reset to full height (with DECOM, row 1 maps to screen row 1).
+    term.vt_write(b"\x1b[?6h\x1b[1;1H\x1b[?6l\x1b[6n");
+    assert_eq!(take_pty_out(&pty_out), b"\x1b[1;1R");
+
+    // Post-DECCOLM text and scroll region must survive `vt_replay` (because
+    // `vt_replay` emits `?40h` and `?3h` BEFORE Step 5 row painting and Step 7 DECSTBM).
+    term.vt_write(b"after-deccolm\x1b[2;3r\x1b[2;4H");
+    let replay = term.vt_replay().unwrap();
+
+    let (mut dst, dst_pty) = new_pty_capture_terminal(20, 5, 100);
+    dst.vt_write(&replay);
+    assert!(dst.mode(40, false));
+    assert!(dst.mode(3, false));
+    assert_eq!(dst.plain_text().unwrap(), "after-deccolm");
+
+    let _ = take_pty_out(&dst_pty);
+    dst.vt_write(b"\x1b[6n");
+    assert_eq!(take_pty_out(&dst_pty), b"\x1b[2;4R");
+
+    dst.vt_write(b"\x1b[?6h\x1b[1;1H\x1b[?6l\x1b[6n");
+    assert_eq!(take_pty_out(&dst_pty), b"\x1b[2;1R");
+
+    // Unsetting `?3l` while `?40h` is active clears mode 3 while keeping mode 40.
+    dst.vt_write(b"\x1b[?3l");
+    assert!(dst.mode(40, false));
+    assert!(!dst.mode(3, false));
+}
+
+#[test]
+fn declrmm_reports_not_recognized_and_replay_uses_decstbm_only() {
+    let (mut term, pty_out) = new_pty_capture_terminal(20, 6, 100);
+
+    term.vt_write(b"\x1b[?69$p");
+    assert_eq!(take_pty_out(&pty_out), b"\x1b[?69;0$y");
+
+    term.vt_write(b"\x1b[?69h");
+    assert!(!term.mode(69, false));
+    term.vt_write(b"\x1b[?69$p");
+    assert_eq!(take_pty_out(&pty_out), b"\x1b[?69;0$y");
+
+    // `CSI s` unconditionally maps to SCOSC (save cursor), not DECSLRM.
+    term.vt_write(b"\x1b[4;3H\x1b[s\x1b[1;1H\x1b[u\x1b[6n");
+    assert_eq!(take_pty_out(&pty_out), b"\x1b[4;3R");
+
+    // Vertical DECSTBM round-trips through `vt_replay`.
+    term.vt_write(b"\x1b[2;4r");
+    let replay = term.vt_replay().unwrap();
+    let replay_str = String::from_utf8_lossy(&replay);
+    assert!(replay_str.contains("\x1b[2;4r"), "missing DECSTBM in replay: {replay_str:?}");
+    assert!(!replay_str.contains("?69"), "unexpected ?69 in replay: {replay_str:?}");
+
+    let (mut dst, dst_pty) = new_pty_capture_terminal(20, 6, 100);
+    dst.vt_write(&replay);
+    dst.vt_write(b"\x1b[?6h\x1b[1;1H\x1b[?6l\x1b[6n");
+    assert_eq!(take_pty_out(&dst_pty), b"\x1b[2;1R");
+}
+
+#[test]
+fn query_response_policy_table() {
+    let (mut term, pty_out) = new_pty_capture_terminal(40, 10, 100);
+
+    // 1. DA1 (`CSI c`, `CSI 0 c`, `ESC Z`) -> `\x1b[?6c`
+    for seq in [b"\x1b[c".as_slice(), b"\x1b[0c", b"\x1bZ"] {
+        term.vt_write(seq);
+        assert_eq!(take_pty_out(&pty_out), b"\x1b[?6c");
+    }
+
+    // 2. DA2 (`CSI > c`, `CSI > 0 c`) -> `\x1b[>0;<ver>;1c`
+    for seq in [b"\x1b[>c".as_slice(), b"\x1b[>0c"] {
+        term.vt_write(seq);
+        let reply = take_pty_out(&pty_out);
+        let reply_str = std::str::from_utf8(&reply).expect("valid utf8 DA2");
+        assert!(reply_str.starts_with("\x1b[>0;"), "unexpected DA2 reply: {reply_str:?}");
+        assert!(reply_str.ends_with(";1c"), "unexpected DA2 reply: {reply_str:?}");
+        let ver_part = &reply_str[5..reply_str.len() - 3];
+        assert!(!ver_part.is_empty() && ver_part.bytes().all(|b| b.is_ascii_digit()));
+    }
+
+    // 3. DA3 (`CSI = c`, `CSI = 0 c`) -> no reply
+    term.vt_write(b"\x1b[=c\x1b[=0c");
+    assert!(take_pty_out(&pty_out).is_empty());
+
+    // 4. XTVERSION (`CSI > q`, `CSI > 0 q`) -> no reply
+    term.vt_write(b"\x1b[>q\x1b[>0q");
+    assert!(take_pty_out(&pty_out).is_empty());
+
+    // 5. Kitty APC graphics (`\x1b_G...\x1b\\`) -> no reply and clean grid
+    term.vt_write(b"clean");
+    term.vt_write(b"\x1b_Gi=1,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\");
+    assert!(take_pty_out(&pty_out).is_empty());
+    assert_eq!(term.plain_text().unwrap(), "clean");
+
+    // 6. OSC 52 store and `?` query -> no reply
+    term.vt_write(b"\x1b]52;c;aGVsbG8=\x07");
+    assert!(take_pty_out(&pty_out).is_empty());
+    term.vt_write(b"\x1b]52;c;?\x07");
+    assert!(take_pty_out(&pty_out).is_empty());
+}
+
+#[test]
+fn vt_replay_preserves_alt_screen() {
+    let mut src = Terminal::new(20, 5, 100, Callbacks::default()).unwrap();
+    src.vt_write(b"primary-line");
+    src.vt_write(b"\x1b[?1049h\x1b[?1000h\x1b[2;3Halt-line");
+    assert_eq!(src.active_screen(), Screen::Alternate);
+
+    let replay = src.vt_replay().unwrap();
+    let mut dst = Terminal::new(20, 5, 100, Callbacks::default()).unwrap();
+    dst.vt_write(&replay);
+
+    assert_eq!(dst.active_screen(), Screen::Alternate);
+    assert_eq!(dst.plain_text().unwrap(), src.plain_text().unwrap());
+    assert!(dst.mode(1000, false));
+
+    let mut rs_src = RenderState::new().unwrap();
+    rs_src.update(&mut src).unwrap();
+    let mut rs_dst = RenderState::new().unwrap();
+    rs_dst.update(&mut dst).unwrap();
+    let c_src = rs_src.cursor().unwrap();
+    let c_dst = rs_dst.cursor().unwrap();
+    assert_eq!((c_dst.x, c_dst.y), (c_src.x, c_src.y));
+
+    // Source primary screen remained untouched.
+    src.vt_write(b"\x1b[?1049l");
+    assert_eq!(src.active_screen(), Screen::Primary);
+    assert_eq!(src.plain_text().unwrap(), "primary-line");
+}
+
+#[test]
+fn vt_replay_preserves_osc8_hyperlinks_on_cells_and_cursor_template() {
+    let mut src = Terminal::new(40, 4, 100, Callbacks::default()).unwrap();
+    src.vt_write(
+        b"\x1b]8;id=link1;https://example.com\x07click\x1b]8;;\x07 plain \x1b]8;id=open1;https://open.example.org\x07",
+    );
+
+    let replay = src.vt_replay().unwrap();
+    let replay_str = String::from_utf8_lossy(&replay);
+    assert!(replay_str.contains("\x1b]8;id=link1;https://example.com\x1b\\"));
+    assert!(replay_str.contains("\x1b]8;id=open1;https://open.example.org\x1b\\"));
+
+    let mut dst = Terminal::new(40, 4, 100, Callbacks::default()).unwrap();
+    dst.vt_write(&replay);
+
+    // Subsequent writes inherit the open hyperlink on the cursor template.
+    src.vt_write(b"tail");
+    dst.vt_write(b"tail");
+    assert_eq!(dst.plain_text().unwrap(), src.plain_text().unwrap());
+    assert_eq!(dst.vt_replay().unwrap(), src.vt_replay().unwrap());
+}
+
+#[test]
+fn vt_replay_preserves_wide_char_at_wrap_boundary() {
+    let mut src = Terminal::new(5, 4, 100, Callbacks::default()).unwrap();
+    // Row 0: "abcd" + LEADING_WIDE_CHAR_SPACER at col 4 -> Row 1: "世ef"
+    // Row 2: "a" + CUF 3 + LEADING_WIDE_CHAR_SPACER at col 4 -> Row 3: "界gh"
+    src.vt_write("abcd世ef\r\na\x1b[3C界gh".as_bytes());
+
+    let replay = src.vt_replay().unwrap();
+    let mut dst = Terminal::new(5, 4, 100, Callbacks::default()).unwrap();
+    dst.vt_write(&replay);
+
+    assert_eq!(dst.plain_text().unwrap(), src.plain_text().unwrap());
+    assert_eq!(dst.plain_text_unwrapped().unwrap(), src.plain_text_unwrapped().unwrap());
+
+    let src_cells = snapshot_cells(&mut src);
+    let dst_cells = snapshot_cells(&mut dst);
+    for (r, (sr, dr)) in src_cells.iter().zip(dst_cells.iter()).enumerate() {
+        for (c, (sc, dc)) in sr.iter().zip(dr.iter()).enumerate() {
+            assert_eq!(sc.text, dc.text, "cell text mismatch at ({r}, {c})");
+        }
+    }
+}
+
+#[test]
+fn vt_replay_preserves_decstbm_and_decom_cursor_position() {
+    let (mut src, src_pty) = new_pty_capture_terminal(20, 6, 100);
+    src.vt_write(b"row1\r\nrow2\r\nrow3\r\nrow4\r\nrow5\r\nrow6");
+    src.vt_write(b"\x1b[2;4r\x1b[?6h\x1b[2;5H");
+    assert!(src.mode(6, false));
+
+    let _ = take_pty_out(&src_pty);
+    src.vt_write(b"\x1b[6n");
+    let expected_dsr = take_pty_out(&src_pty);
+    // With `DECSTBM` `[2;4r` and `DECOM` (`?6h`), relative `(2, 5)` lands at screen `(3, 5)`.
+    assert_eq!(expected_dsr, b"\x1b[3;5R");
+
+    let replay = src.vt_replay().unwrap();
+    let (mut dst, dst_pty) = new_pty_capture_terminal(20, 6, 100);
+    dst.vt_write(&replay);
+
+    assert!(dst.mode(6, false));
+    let _ = take_pty_out(&dst_pty);
+    dst.vt_write(b"\x1b[6n");
+    assert_eq!(take_pty_out(&dst_pty), expected_dsr);
+
+    // Scrolling inside DECSTBM [2;4r leaves row 1 and row 5 intact.
+    dst.vt_write(b"\x1b[3;1H\r\n");
+    let text = dst.plain_text().unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines[0], "row1");
+    assert_eq!(lines[4], "row5");
+}
+
+#[test]
+fn vt_replay_preserves_charsets_and_active_shift() {
+    // Exercise G0 (`\x1b(0`), G1 (`\x1b)0` + `\x0e`), and G2 (`\x1b*0` + `\x1bn`) / G3 (`\x1b+0` + `\x1bo`).
+    let mut src = Terminal::new(20, 4, 100, Callbacks::default()).unwrap();
+    src.vt_write(b"\x1b(0q\x1b)0\x0ex");
+
+    let replay = src.vt_replay().unwrap();
+    let mut dst = Terminal::new(20, 4, 100, Callbacks::default()).unwrap();
+    dst.vt_write(&replay);
+    assert_eq!(dst.plain_text().unwrap(), src.plain_text().unwrap());
+
+    // G1 remains active in `dst`, so writing `q` still renders DEC line-drawing `─`.
+    src.vt_write(b"q");
+    dst.vt_write(b"q");
+    assert_eq!(dst.plain_text().unwrap(), src.plain_text().unwrap());
+    assert_eq!(dst.plain_text().unwrap(), "─│─");
+
+    // Also test G2 (`\x1bn`) and G3 (`\x1bo`) active shifts.
+    for (setup, ch) in [
+        (b"\x1b*0\x1bn".as_slice(), b"q".as_slice()),
+        (b"\x1b+0\x1bo".as_slice(), b"x".as_slice()),
+    ] {
+        let mut s = Terminal::new(10, 2, 10, Callbacks::default()).unwrap();
+        s.vt_write(setup);
+        let r = s.vt_replay().unwrap();
+        let mut d = Terminal::new(10, 2, 10, Callbacks::default()).unwrap();
+        d.vt_write(&r);
+        s.vt_write(ch);
+        d.vt_write(ch);
+        assert_eq!(d.plain_text().unwrap(), s.plain_text().unwrap());
+    }
+}
+
+#[test]
+fn vt_replay_preserves_custom_tabstops() {
+    let mut src = Terminal::new(30, 4, 100, Callbacks::default()).unwrap();
+    src.vt_write(b"\x1b[3g\x1b[1;5H\x1bH\x1b[1;11H\x1bH\x1b[1;1Ha\tb\tc");
+
+    let replay = src.vt_replay().unwrap();
+    let mut dst = Terminal::new(30, 4, 100, Callbacks::default()).unwrap();
+    dst.vt_write(&replay);
+
+    // Pre-replay visual alignment at custom tabstop columns (0, 4, 10) survived.
+    let pre_cells = snapshot_cells(&mut dst);
+    assert_eq!(pre_cells[0][0].text, "a");
+    assert_eq!(pre_cells[0][4].text, "b");
+    assert_eq!(pre_cells[0][10].text, "c");
+
+    // Post-replay `\t` lands on the preserved custom stops (col 4 and col 10).
+    src.vt_write(b"\x1b[2;1Hx\ty\tz");
+    dst.vt_write(b"\x1b[2;1Hx\ty\tz");
+    assert_eq!(dst.selection_text((0, 1), (11, 1)), src.selection_text((0, 1), (11, 1)));
+    assert_eq!(dst.selection_text((0, 1), (11, 1)).as_deref(), Some("x\ty\tz"));
+
+    let cells = snapshot_cells(&mut dst);
+    assert_eq!(cells[1][0].text, "x");
+    assert_eq!(cells[1][4].text, "y");
+    assert_eq!(cells[1][10].text, "z");
+}
+
+#[test]
+fn vt_replay_preserves_osc10_11_12_dynamic_colors() {
+    let mut src = Terminal::new(20, 4, 100, Callbacks::default()).unwrap();
+    src.vt_write(b"\x1b]10;rgb:11/22/33\x07\x1b]11;rgb:44/55/66\x07\x1b]12;rgb:aa/bb/cc\x07");
+
+    let replay = src.vt_replay().unwrap();
+    let (mut dst, dst_pty) = new_pty_capture_terminal(20, 4, 100);
+    dst.vt_write(&replay);
+
+    let _ = take_pty_out(&dst_pty);
+    dst.vt_write(b"\x1b]10;?\x07\x1b]11;?\x07\x1b]12;?\x07");
+    assert_eq!(
+        take_pty_out(&dst_pty),
+        b"\x1b]10;rgb:1111/2222/3333\x07\x1b]11;rgb:4444/5555/6666\x07\x1b]12;rgb:aaaa/bbbb/cccc\x07"
+    );
+}
+
+#[test]
+fn vt_replay_round_trips_one_column_terminal() {
+    let mut src = Terminal::new(1, 4, 100, Callbacks::default()).unwrap();
+    src.vt_write(b"a\r\nb\r\n\x1b[31mc\x1b[0m\r\nd\r\ne\r\nf\x1b[3;1H");
+
+    let replay = src.vt_replay().unwrap();
+    let mut dst = Terminal::new(1, 4, 100, Callbacks::default()).unwrap();
+    dst.vt_write(&replay);
+
+    assert_eq!(dst.cols(), 1);
+    assert_eq!(dst.rows(), 4);
+    assert_eq!(dst.scrollback_rows(), src.scrollback_rows());
+    assert_eq!(dst.plain_text().unwrap(), src.plain_text().unwrap());
+
+    let src_cells = snapshot_cells(&mut src);
+    let dst_cells = snapshot_cells(&mut dst);
+    for (r, (sr, dr)) in src_cells.iter().zip(dst_cells.iter()).enumerate() {
+        assert_eq!(sr.len(), 1);
+        assert_eq!(dr.len(), 1);
+        assert_eq!(sr[0].text, dr[0].text, "1-col text mismatch at row {r}");
+        assert_eq!(sr[0].fg, dr[0].fg, "1-col fg mismatch at row {r}");
+    }
+
+    let mut rs_src = RenderState::new().unwrap();
+    rs_src.update(&mut src).unwrap();
+    let mut rs_dst = RenderState::new().unwrap();
+    rs_dst.update(&mut dst).unwrap();
+    assert_eq!(rs_dst.cursor().map(|c| (c.x, c.y)), rs_src.cursor().map(|c| (c.x, c.y)));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore]
+fn measure_10k_scrollback_memory_footprint() {
+    fn proc_status_kib(key: &str) -> u64 {
+        let status = std::fs::read_to_string("/proc/self/status").expect("/proc/self/status");
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix(key) {
+                let num = rest
+                    .trim()
+                    .trim_end_matches("kB")
+                    .trim()
+                    .parse::<u64>()
+                    .expect("kB integer");
+                return num;
+            }
+        }
+        panic!("missing {key} in /proc/self/status");
+    }
+
+    fn measure_batch(cols: u16, rows: u16, count: usize, line_len: usize) {
+        let payload_tail: String = std::iter::repeat('x').take(line_len).collect();
+        let total_lines = 10_000usize + rows as usize - 1;
+        let before_rss = proc_status_kib("VmRSS:");
+        let mut terms = Vec::with_capacity(count);
+        for _ in 0..count {
+            let mut term = Terminal::new(cols, rows, 10_000, Callbacks::default()).unwrap();
+            for i in 0..total_lines {
+                let line = format!("row-{i:05}-{payload_tail}\r\n");
+                term.vt_write(line.as_bytes());
+            }
+            assert_eq!(term.scrollback_rows(), 10_000);
+            terms.push(term);
+        }
+        std::hint::black_box(&terms);
+        let after_rss = proc_status_kib("VmRSS:");
+        let hwm = proc_status_kib("VmHWM:");
+        let delta_kib = after_rss.saturating_sub(before_rss);
+        let per_pane_kib = delta_kib as f64 / count as f64;
+        let per_pane_mib = per_pane_kib / 1024.0;
+        println!(
+            "scrollback_mem {cols}x{rows} (10k lines, {count} panes): VmRSS before={before_rss} KiB after={after_rss} KiB delta={delta_kib} KiB ({per_pane_kib:.1} KiB / {per_pane_mib:.2} MiB per pane), VmHWM={hwm} KiB"
+        );
+        drop(terms);
+    }
+
+    if let Ok(mode) = std::env::var("MTYX_MEM_BENCH") {
+        match mode.as_str() {
+            "80x24" => measure_batch(80, 24, 10, 50),
+            "120x40" => measure_batch(120, 40, 10, 80),
+            other => panic!("unknown MTYX_MEM_BENCH={other}"),
+        }
+        return;
+    }
+
+    println!(
+        "struct_sizes: Terminal={} B, RenderState={} B, Cell={} B",
+        std::mem::size_of::<Terminal>(),
+        std::mem::size_of::<RenderState>(),
+        std::mem::size_of::<Cell>(),
+    );
+    let exe = std::env::current_exe().expect("current_exe");
+    for dims in ["80x24", "120x40"] {
+        let out = std::process::Command::new(&exe)
+            .args(["--ignored", "--exact", "measure_10k_scrollback_memory_footprint", "--nocapture"])
+            .env("MTYX_MEM_BENCH", dims)
+            .output()
+            .expect("spawn memory measurement child");
+        assert!(out.status.success(), "child {dims} failed: {}", String::from_utf8_lossy(&out.stderr));
+        print!("{}", String::from_utf8_lossy(&out.stdout));
+    }
+}

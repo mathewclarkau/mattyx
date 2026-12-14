@@ -18,6 +18,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
 use mux_core::platform::transport;
 use mux_core::{Mux, MuxEvent, PipeTransport, SurfaceOptions, SUBSCRIBER_QUEUE_CAPACITY};
 use serde_json::{json, Value};
@@ -140,6 +141,11 @@ fn identify_envelope_and_data_shape() {
     assert!(data["app"].is_string(), "app must be a string: {data}");
     assert!(data["version"].is_string(), "version must be a string: {data}");
     assert!(data["protocol"].is_number(), "protocol must be a number: {data}");
+    assert_eq!(
+        data["protocol"].as_u64(),
+        Some(u64::from(mux_core::server::PROTOCOL_VERSION)),
+        "identify protocol must match PROTOCOL_VERSION: {data}"
+    );
     assert!(data["session"].is_string(), "session must be a string: {data}");
     assert!(data["pid"].is_number(), "pid must be a number: {data}");
     let capabilities = &data["capabilities"];
@@ -149,13 +155,13 @@ fn identify_envelope_and_data_shape() {
         "capabilities.input-ack must be a bool: {capabilities}"
     );
     // Issue #176: additive boolean capability for in-band OSC 7501 agent
-    // status. `PROTOCOL_VERSION` stays 8; peers discover support here.
+    // status (no `PROTOCOL_VERSION` bump; peers discover support here).
     assert!(
         capabilities["osc7501"].is_boolean(),
         "capabilities.osc7501 must be a bool: {capabilities}"
     );
-    // Issue #213: additive control-verb capabilities. `PROTOCOL_VERSION`
-    // stays 8; peers discover the verbs here.
+    // Issue #213: additive control-verb capabilities (no `PROTOCOL_VERSION`
+    // bump; peers discover the verbs here).
     for key in ["reload-config", "window-title", "scroll-changed"] {
         assert!(
             capabilities[key].is_boolean(),
@@ -163,7 +169,7 @@ fn identify_envelope_and_data_shape() {
         );
     }
     // Issue #214 additive: the `respawn` verb rides its own capability
-    // key exactly like #213's verbs; `PROTOCOL_VERSION` stays 8.
+    // key exactly like #213's verbs (no `PROTOCOL_VERSION` bump).
     assert!(
         capabilities["respawn"].is_boolean(),
         "capabilities.respawn must be a bool (issue #214): {capabilities}"
@@ -1248,4 +1254,109 @@ fn stalled_subscribe_stream_is_told_what_it_missed() {
     );
     // The warning is one-shot: the total does not move while we drain.
     assert_eq!(identify_dropped_events(sock, 8), dropped);
+}
+
+/// Issue #242: wire-level coverage of `vt-state` and `attach-surface` VT
+/// replay frames, decoding the base64 payload and replaying it into a fresh
+/// `mux_vt::Terminal` to verify plain-text parity with `read-screen`.
+#[test]
+fn attach_surface_and_vt_state_replay_match_read_screen() {
+    let server = mux_with_command(
+        "wire-vt-replay",
+        vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "printf '\\033[1;31mWIRE_REPLAY_OK\\033[0m\\r\\nline2\\n'; exec cat".into(),
+        ],
+    );
+
+    let expected_text = wait_for(
+        || {
+            let screen =
+                rpc(&server.sock, json!({"id": 109, "cmd": "read-screen", "surface": server.surface}));
+            let text = screen["data"]["text"].as_str()?;
+            (text.contains("WIRE_REPLAY_OK") && text.contains("line2")).then(|| text.to_string())
+        },
+        Duration::from_secs(10),
+    )
+    .expect("read-screen must show WIRE_REPLAY_OK and line2");
+
+    let vt_resp =
+        rpc(&server.sock, json!({"id": 110, "cmd": "vt-state", "surface": server.surface}));
+    assert_envelope(&vt_resp, 110);
+    let vt_data = &vt_resp["data"];
+    assert_key_set(vt_data, &["cols", "rows", "data"]);
+    let cols = u16::try_from(vt_data["cols"].as_u64().expect("vt-state cols must be u64")).unwrap();
+    let rows = u16::try_from(vt_data["rows"].as_u64().expect("vt-state rows must be u64")).unwrap();
+    assert!(cols >= 1 && rows >= 1, "vt-state dimensions must be positive: {vt_data}");
+    let vt_bytes = base64::engine::general_purpose::STANDARD
+        .decode(vt_data["data"].as_str().expect("vt-state data must be a base64 string"))
+        .expect("vt-state data must decode as base64");
+    let mut vt_term =
+        mux_vt::Terminal::new(cols, rows, 10_000, mux_vt::Callbacks::default()).unwrap();
+    vt_term.vt_write(&vt_bytes);
+    assert_eq!(
+        vt_term.plain_text().unwrap(),
+        expected_text,
+        "vt-state replay must match read-screen"
+    );
+
+    let stream = connect(&server.sock);
+    let mut writer = stream.try_clone_box().unwrap();
+    let mut reader = BufReader::new(stream);
+    let _ = reader.get_ref().set_read_timeout(Some(Duration::from_secs(10)));
+    writeln!(
+        writer,
+        "{}",
+        serde_json::to_string(
+            &json!({"id": 111, "cmd": "attach-surface", "surface": server.surface})
+        )
+        .unwrap()
+    )
+    .unwrap();
+
+    let mut vt_event: Option<Value> = None;
+    let mut attach_reply: Option<Value> = None;
+    while vt_event.is_none() || attach_reply.is_none() {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).expect("attach-surface line must arrive");
+        assert!(n > 0, "attach-surface stream closed before reply and vt-state event");
+        let value: Value = serde_json::from_str(&line).unwrap();
+        if value.get("id").is_some() {
+            assert_envelope(&value, 111);
+            attach_reply = Some(value);
+        } else if value["event"].as_str() == Some("vt-state") {
+            vt_event = Some(value);
+        }
+    }
+
+    let vt_event = vt_event.unwrap();
+    assert_key_set(&vt_event, &["event", "surface", "cols", "rows", "data"]);
+    assert_eq!(
+        vt_event["surface"],
+        json!(server.surface),
+        "vt-state event surface must match requested surface: {vt_event}"
+    );
+    let attach_cols =
+        u16::try_from(vt_event["cols"].as_u64().expect("attach vt-state cols must be u64"))
+            .unwrap();
+    let attach_rows =
+        u16::try_from(vt_event["rows"].as_u64().expect("attach vt-state rows must be u64"))
+            .unwrap();
+    assert!(
+        attach_cols >= 1 && attach_rows >= 1,
+        "attach vt-state dimensions must be positive: {vt_event}"
+    );
+    let attach_bytes = base64::engine::general_purpose::STANDARD
+        .decode(vt_event["data"].as_str().expect("attach vt-state data must be a base64 string"))
+        .expect("attach vt-state data must decode as base64");
+    let mut attach_term =
+        mux_vt::Terminal::new(attach_cols, attach_rows, 10_000, mux_vt::Callbacks::default())
+            .unwrap();
+    attach_term.vt_write(&attach_bytes);
+    assert_eq!(
+        attach_term.plain_text().unwrap(),
+        expected_text,
+        "attach-surface vt-state replay must match read-screen"
+    );
 }

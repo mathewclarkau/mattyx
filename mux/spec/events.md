@@ -295,7 +295,7 @@ Payload:
 object{event:"vt-state",surface:Id,cols:uint16,rows:uint16,data:Base64}
 ```
 
-Meaning: Initial VT replay for an attached PTY surface. Replaying `data` into a fresh Ghostty VT terminal with the supplied cell size reproduces current state.
+Meaning: Initial VT replay for an attached PTY surface. Replaying `data` into a fresh `mux-vt` terminal with the supplied cell size reproduces current state.
 
 Example:
 

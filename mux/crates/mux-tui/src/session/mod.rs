@@ -4,7 +4,7 @@
 //! remote one over the control socket (`Session::Remote`). Remote
 //! surfaces are mirrored locally: the server sends a VT replay of each
 //! surface's state followed by the live pty stream, and the client feeds
-//! both into its own ghostty terminal. Rendering, key encoding, and mode
+//! both into its own mux-vt terminal. Rendering, key encoding, and mode
 //! queries then work identically in both cases.
 
 mod daemon;

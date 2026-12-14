@@ -54,6 +54,15 @@ pub enum ColorSpec {
 /// graphemes occupy the head cell; the following spacer cell also has
 /// empty text. Colors preserve palette indices unless the application
 /// authored direct RGB.
+///
+/// ## ABI Decision: `underline: bool` and no `hyperlink` field
+/// `Cell` intentionally preserves `pub underline: bool` (matching
+/// `Flags::ALL_UNDERLINES`) and omits any `hyperlink` field because `mux-tui`'s
+/// `ratatui` renderer (`mux-tui/src/ui/pane.rs`) consumes only
+/// `Modifier::UNDERLINED` and has no hyperlink rendering. Meanwhile,
+/// [`Terminal::vt_replay`] preserves all SGR `4:x` underline styles (`4`,
+/// `4:2`, `4:3`, `4:4`, `4:5`), SGR `58` underline color, and `OSC 8` hyperlinks
+/// losslessly across attach/detach.
 #[derive(Debug, Clone, Default)]
 pub struct Cell {
     pub text: String,

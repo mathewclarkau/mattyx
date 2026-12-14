@@ -362,7 +362,7 @@ impl Deref for Surface {
     }
 }
 
-/// A single terminal surface: PTY child plus ghostty VT state.
+/// A single terminal surface: PTY child plus mux-vt terminal state.
 ///
 /// The terminal is behind a mutex; the pty reader thread holds it only
 /// while feeding bytes, renderers hold it only while snapshotting into a
@@ -1312,7 +1312,7 @@ impl Surface {
         let Some(pty) = self.as_pty() else {
             return Err(mux_vt::Error::InvalidValue);
         };
-        let mut term = pty.term.lock().unwrap();
+        let term = pty.term.lock().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         // Snapshot and tap registration under the same terminal lock:
         // the reader thread cannot apply bytes between the two.

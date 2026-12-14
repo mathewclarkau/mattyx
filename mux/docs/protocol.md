@@ -22,10 +22,10 @@ The client (`mtyx <verb>`) resolves the daemon socket in this order:
 
 ```json
 {"id":1,"cmd":"identify"}
-{"id":1,"ok":true,"data":{"app":"mtyx","version":"...","protocol":8,"capabilities":{"input-ack":true,"osc7501":true,"reload-config":true,"window-title":true,"scroll-changed":true,"respawn":true},"session":"main","pid":12345,"dropped_events":0}}
+{"id":1,"ok":true,"data":{"app":"mtyx","version":"...","protocol":9,"capabilities":{"input-ack":true,"osc7501":true,"reload-config":true,"window-title":true,"scroll-changed":true,"respawn":true},"session":"main","pid":12345,"dropped_events":0}}
 ```
 
-Since issue #195 the reply also carries `dropped_events` (additive reply key; `protocol` stays 8): the number of events the daemon's broadcaster has dropped for stalled subscribers since it started, across every subscriber it has had. Each subscriber's queue is bounded (4096 events) and a full queue drops rather than blocks the emitter, so a client that stops reading its `subscribe` stream loses the surplus; `dropped_events` is the operator-visible total — `0` means nothing has overflowed, and it never decreases. The affected stream is told too: see [Events](#events).
+Since issue #195 the reply also carries `dropped_events` (additive reply key; no protocol bump): the number of events the daemon's broadcaster has dropped for stalled subscribers since it started, across every subscriber it has had. Each subscriber's queue is bounded (4096 events) and a full queue drops rather than blocks the emitter, so a client that stops reading its `subscribe` stream loses the surplus; `dropped_events` is the operator-visible total — `0` means nothing has overflowed, and it never decreases. The affected stream is told too: see [Events](#events).
 
 ## Reply Envelope
 
@@ -167,7 +167,7 @@ The shape is pinned by `run_env_shape_and_values_are_not_echoed`,
 ### Control verbs: ping, reload-config, window-title (issue #213)
 
 Four additive verbs ported from upstream's control-verb batch. None changes
-existing request/reply shapes; `PROTOCOL_VERSION` stays 8 and the
+existing request/reply shapes; there is no `PROTOCOL_VERSION` bump and the
 `identify` capability keys `reload-config`, `window-title` and
 `scroll-changed` advertise them.
 
@@ -176,7 +176,7 @@ metadata:
 
 ```json
 {"id":2,"cmd":"ping"}
-{"id":2,"ok":true,"data":{"ok":true,"version":"0.17.2","protocol":8}}
+{"id":2,"ok":true,"data":{"ok":true,"version":"0.17.2","protocol":9}}
 ```
 
 `reload-config` asks attached TUI frontends to re-read the mux config from
@@ -424,7 +424,7 @@ When the stream ends, it sends:
 
 ## Client Compatibility
 
-The remote TUI requires protocol v8. It refuses servers reporting any other protocol version because heuristic agent-state reports must parse identically on both ends (`session/remote.rs`); attach streams also need resize markers carrying replay data (v6) and the v7 `identify` capabilities record (issue #88).
+The remote TUI requires protocol v9. It refuses servers reporting any other protocol version because `attach-surface`/`vt-state` replay streams were cut over to the pure-Rust `mux-vt` engine and heuristic agent-state reports must parse identically on both ends (`session/remote.rs`); attach streams also need resize markers carrying replay data (v6) and the v7 `identify` capabilities record (issue #88).
 
 Attach clients mirror PTY surfaces locally. On first render, a client can resize the server surface before requesting `attach-surface`, so the initial VT replay is captured at the visible geometry.
 

@@ -374,7 +374,7 @@ print("host color probe replies did not leak to shell ok")
 # Type a command into the shell via the TUI's stdin path (real keystrokes).
 os.write(fd, b"printf 'smoke-marker-%s\\n' ok\r")
 wait_screen_contains(surface_id, "smoke-marker-ok")
-print("keystroke -> pty -> ghostty screen ok")
+print("keystroke -> pty -> mux-vt screen ok")
 
 color_output_start = len(output)
 os.write(

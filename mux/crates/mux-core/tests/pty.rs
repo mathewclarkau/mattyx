@@ -138,7 +138,7 @@ fn surface_runs_command_and_screen_updates() {
     );
     assert!(got.is_some(), "no SurfaceOutput event");
 
-    // ...and the ghostty-backed screen contains the marker.
+    // ...and the mux-vt-backed screen contains the marker.
     let text = wait_for(
         || {
             let text = surface.with_terminal(|t| t.plain_text()).unwrap().unwrap();

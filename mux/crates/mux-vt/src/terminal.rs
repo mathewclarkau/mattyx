@@ -25,6 +25,11 @@ use crate::Result;
 /// blink through cell storage and `RenderState` snapshots.
 pub(crate) const FLAG_BLINK: Flags = Flags::from_bits_retain(0x8000);
 
+const _: () = {
+    assert!(FLAG_BLINK.bits() == 0x8000);
+    assert!(Flags::all().bits() & FLAG_BLINK.bits() == 0);
+};
+
 /// Shared zero-cost marker `CellExtra` attached to explicitly printed `' '`
 /// cells (`Handler::input(' ')`) when no underline color or hyperlink is set.
 ///
@@ -193,10 +198,14 @@ impl EventListener for EventQueue {
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ExtraModes {
+    /// DEC `?3` (`DECCOLM` 132-column mode, gated by DEC `?40`).
+    pub column_mode_132: bool,
     /// DEC `?5` (`DECSCNM` reverse video).
     pub reverse_colors: bool,
     /// DEC `?9` (X10 mouse click reporting).
     pub x10_mouse: bool,
+    /// DEC `?40` (allow `DECCOLM` `?3h`/`?3l`, default `false`).
+    pub allow_deccolm: bool,
     /// DEC `?67` (`DECBKM` backarrow sends BS `0x08`).
     pub backarrow_is_bs: bool,
     /// DEC `?1036` / `?1039` (Meta/Alt sends ESC prefix).
@@ -206,8 +215,10 @@ pub(crate) struct ExtraModes {
 impl Default for ExtraModes {
     fn default() -> Self {
         Self {
+            column_mode_132: false,
             reverse_colors: false,
             x10_mouse: false,
+            allow_deccolm: false,
             backarrow_is_bs: false,
             alt_sends_esc: true,
         }
@@ -217,8 +228,8 @@ impl Default for ExtraModes {
 /// Wrapper around `alacritty_terminal::Term` intercepting `vte::ansi::Handler`
 /// events so we track title stack, custom tabstops, scroll region, active
 /// charset, `modifyOtherKeys`, SGR blink, explicit spaces, and DEC private
-/// modes not natively tracked by `Term` (`?9`, `?67`, `?1036`, `?1039`, `?47`,
-/// `?1047`).
+/// modes not natively tracked or gated by `Term` (`?3`, `?5`, `?9`, `?40`,
+/// `?47`, `?67`, `?1036`, `?1039`, `?1047`).
 pub(crate) struct HandlerWrapper {
     pub term: Term<EventQueue>,
     pub events: EventQueue,
@@ -536,11 +547,23 @@ impl Handler for HandlerWrapper {
 
     fn set_private_mode(&mut self, mode: PrivateMode) {
         match mode {
+            PrivateMode::Named(ansi::NamedPrivateMode::ColumnMode) => {
+                if !self.extra_modes.allow_deccolm {
+                    self.extra_modes.column_mode_132 = false;
+                    return;
+                }
+                self.extra_modes.column_mode_132 = true;
+                self.scroll_region = (0, self.term.screen_lines());
+                self.term.set_private_mode(mode);
+            }
             PrivateMode::Unknown(5) => {
                 self.extra_modes.reverse_colors = true;
             }
             PrivateMode::Unknown(9) => {
                 self.extra_modes.x10_mouse = true;
+            }
+            PrivateMode::Unknown(40) => {
+                self.extra_modes.allow_deccolm = true;
             }
             PrivateMode::Unknown(47 | 1047) => {
                 if !self.term.mode().contains(TermMode::ALT_SCREEN) {
@@ -572,11 +595,23 @@ impl Handler for HandlerWrapper {
 
     fn unset_private_mode(&mut self, mode: PrivateMode) {
         match mode {
+            PrivateMode::Named(ansi::NamedPrivateMode::ColumnMode) => {
+                if !self.extra_modes.allow_deccolm {
+                    self.extra_modes.column_mode_132 = false;
+                    return;
+                }
+                self.extra_modes.column_mode_132 = false;
+                self.scroll_region = (0, self.term.screen_lines());
+                self.term.unset_private_mode(mode);
+            }
             PrivateMode::Unknown(5) => {
                 self.extra_modes.reverse_colors = false;
             }
             PrivateMode::Unknown(9) => {
                 self.extra_modes.x10_mouse = false;
+            }
+            PrivateMode::Unknown(40) => {
+                self.extra_modes.allow_deccolm = false;
             }
             PrivateMode::Unknown(47 | 1047) => {
                 if self.term.mode().contains(TermMode::ALT_SCREEN) {
@@ -595,8 +630,12 @@ impl Handler for HandlerWrapper {
 
     fn report_private_mode(&mut self, mode: PrivateMode) {
         let custom_state = match mode {
+            PrivateMode::Named(ansi::NamedPrivateMode::ColumnMode) => {
+                Some((3u16, self.extra_modes.allow_deccolm && self.extra_modes.column_mode_132))
+            }
             PrivateMode::Unknown(5) => Some((5u16, self.extra_modes.reverse_colors)),
             PrivateMode::Unknown(9) => Some((9u16, self.extra_modes.x10_mouse)),
+            PrivateMode::Unknown(40) => Some((40u16, self.extra_modes.allow_deccolm)),
             PrivateMode::Unknown(47) => {
                 Some((47u16, self.term.mode().contains(TermMode::ALT_SCREEN)))
             }
@@ -938,6 +977,35 @@ fn hex_val(b: u8) -> Option<u8> {
 }
 
 /// A terminal instance: pure-Rust VT parser plus full screen/scrollback state.
+///
+/// ## Compatibility & Query-Response Policy
+///
+/// ### `DECCOLM` (`?3h`/`?3l`) and DEC mode `40` (`?40h`/`?40l`)
+/// - `DECCOLM` is gated on DEC mode `40` (`ExtraModes::allow_deccolm`, default
+///   `false`). When mode `40` is unset, `?3h`/`?3l` are complete no-ops
+///   preserving grid contents, scroll region, and cursor position.
+/// - When mode `40` is set, `?3h`/`?3l` clear the grid, reset the scroll region
+///   to full screen height, and home the cursor to `(0, 0)` **without**
+///   unilaterally resizing `logical_cols` out of sync with `Mux`/PTY geometry.
+///
+/// ### `DECLRMM` (`?69`) and `DECSLRM` (`CSI Pl ; Pr s`)
+/// Intentionally unsupported (`alacritty_terminal::Term` supports vertical
+/// `DECSTBM` scroll regions only, and `vte::ansi::Processor` dispatches `CSI s`
+/// unconditionally to `save_cursor_position` / `SCOSC`):
+/// - `DECRPM ?69$p` reports `\x1b[?69;0$y` (`not_recognized`).
+/// - `?69h`/`?69l` remain `Unknown(69)` no-ops (`mode(69, false) == false`).
+/// - `CSI s` maps to `SCOSC` (save cursor).
+/// - [`Terminal::vt_replay`] emits vertical `DECSTBM` (`CSI Pt ; Pb r`) only.
+///
+/// ### Query-Response Table
+/// | Sequence | Policy | Notes |
+/// |---|---|---|
+/// | `DA1` (`CSI c` / `CSI 0 c` / `ESC Z`) | Reply `\x1b[?6c` | VT102 identity via `Term::identify_terminal(None)` |
+/// | `DA2` (`CSI > c` / `CSI > 0 c`) | Reply `\x1b[>0;<ver>;1c` | Secondary DA via `Term::identify_terminal(Some('>'))` |
+/// | `DA3` (`CSI = c` / `CSI = 0 c`) | No reply | Dropped by `Term::identify_terminal` |
+/// | `XTVERSION` (`CSI > q` / `CSI > 0 q`) | No reply | Ignored by `vte::ansi::Processor`; panes use `TERM=xterm-256color` |
+/// | Kitty APC graphics (`\x1b_G...\x1b\\`) | No reply | Consumed by `vte::Parser`; `mux-vt` has no in-pane image store |
+/// | `OSC 52` store (`\x1b]52;c;<b64>\x07`) & query (`\x1b]52;c;?\x07`) | No reply / denied load | `alacritty_terminal` defaults to `Osc52::OnlyCopy`; headless `Terminal` ignores `ClipboardStore` |
 pub struct Terminal {
     pub(crate) handler: HandlerWrapper,
     processor: Processor<StdSyncHandler>,
@@ -1184,12 +1252,14 @@ impl Terminal {
         }
         match mode {
             1 => tm.contains(TermMode::APP_CURSOR),
+            3 => self.handler.extra_modes.allow_deccolm && self.handler.extra_modes.column_mode_132,
             5 => self.handler.extra_modes.reverse_colors,
             6 => tm.contains(TermMode::ORIGIN),
             7 => tm.contains(TermMode::LINE_WRAP),
             9 => self.handler.extra_modes.x10_mouse,
             12 => self.handler.term.cursor_style().blinking,
             25 => tm.contains(TermMode::SHOW_CURSOR),
+            40 => self.handler.extra_modes.allow_deccolm,
             47 | 1047 | 1049 => tm.contains(TermMode::ALT_SCREEN),
             66 => tm.contains(TermMode::APP_KEYPAD),
             67 => self.handler.extra_modes.backarrow_is_bs,
@@ -1480,13 +1550,12 @@ impl Terminal {
     /// the screen contents, styles, cursor, modes, palette, keyboard
     /// state, charsets, and tabstops. This is the attach primitive: a new
     /// frontend replays this, then follows the live pty stream.
-    pub fn vt_replay(&mut self) -> Result<Vec<u8>> {
-        // Never leave a `?2026` sync buffer stranded across an attach snapshot.
-        if self.processor.sync_timeout().sync_timeout().is_some() {
-            self.processor.stop_sync(&mut self.handler);
-            self.drain_events();
-        }
-
+    ///
+    /// Non-mutating (`&self`): when DEC `?2026` synchronized update mode is
+    /// active, this serializes the committed pre-sync grid without ending or
+    /// flushing the live terminal's sync buffer, and omits `\x1b[?2026h` so
+    /// one-shot replay consumers are not stalled awaiting ESU.
+    pub fn vt_replay(&self) -> Result<Vec<u8>> {
         let cols = self.logical_cols as usize;
         let screen_lines = self.logical_rows as usize;
         let history = self.handler.term.history_size();
@@ -1550,10 +1619,19 @@ impl Terminal {
             let _ = write!(IoFmt(&mut out), "\x1b]7;file://{encoded}\x1b\\");
         }
 
-        // 4. Switch to alternate screen before painting if currently in alt screen.
+        // 4. Switch to alternate screen before painting if currently in alt screen,
+        //    and apply DEC `?40h` / `?3h` (`DECCOLM`) BEFORE Step 5 row painting
+        //    and Step 7 `DECSTBM`, because `Term::deccolm()` clears the grid and
+        //    resets the scroll region.
         let is_alt = self.handler.term.mode().contains(TermMode::ALT_SCREEN);
         if is_alt {
             out.extend_from_slice(b"\x1b[?1049h\x1b[H");
+        }
+        if self.handler.extra_modes.allow_deccolm {
+            out.extend_from_slice(b"\x1b[?40h");
+            if self.handler.extra_modes.column_mode_132 {
+                out.extend_from_slice(b"\x1b[?3h");
+            }
         }
 
         // 5. Emit all rows (`-history .. screen_lines`), preserving scrollback

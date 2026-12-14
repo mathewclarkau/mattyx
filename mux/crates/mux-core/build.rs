@@ -91,11 +91,9 @@ fn normalise(raw: &str) -> String {
     trimmed.strip_prefix('v').unwrap_or(trimmed).to_string()
 }
 
-/// `--ignore-submodules` is load-bearing: `scripts/bootstrap.sh` applies
-/// `patches/*.patch` into the `ghostty` submodule on every checkout, so
-/// a plain `git describe --dirty` would mark *every* build — including a
-/// clean CI build from a pristine tag — as dirty. Only our own tracked
-/// files count as a local modification.
+/// `--ignore-submodules` avoids marking builds dirty when an
+/// uninitialized/untracked directory or local submodule state is
+/// present. Only our own tracked files count as a local modification.
 fn is_dirty() -> bool {
     match git(&["status", "--porcelain", "--untracked-files=no", "--ignore-submodules=all"]) {
         Some(out) => !out.is_empty(),
