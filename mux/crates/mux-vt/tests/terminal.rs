@@ -61,7 +61,7 @@ fn title_and_pty_callbacks() {
     let callbacks = Callbacks {
         on_pty_write: Some(Box::new(move |bytes| po.lock().unwrap().extend_from_slice(bytes))),
         on_title_changed: Some(Box::new(move || *tc.lock().unwrap() = true)),
-        on_bell: None,
+        ..Default::default()
     };
     let mut term = Terminal::new(80, 24, 0, callbacks).unwrap();
 
@@ -81,8 +81,7 @@ fn default_colors_answer_osc_queries() {
     let po = pty_out.clone();
     let callbacks = Callbacks {
         on_pty_write: Some(Box::new(move |bytes| po.lock().unwrap().extend_from_slice(bytes))),
-        on_title_changed: None,
-        on_bell: None,
+        ..Default::default()
     };
     let mut term = Terminal::new(80, 24, 0, callbacks).unwrap();
 
@@ -415,8 +414,7 @@ fn new_pty_capture_terminal(
     let po = pty_out.clone();
     let callbacks = Callbacks {
         on_pty_write: Some(Box::new(move |bytes| po.lock().unwrap().extend_from_slice(bytes))),
-        on_title_changed: None,
-        on_bell: None,
+        ..Default::default()
     };
     let term = Terminal::new(cols, rows, scrollback, callbacks).unwrap();
     (term, pty_out)
@@ -591,6 +589,32 @@ fn query_response_policy_table() {
     assert!(take_pty_out(&pty_out).is_empty());
     term.vt_write(b"\x1b]52;c;?\x07");
     assert!(take_pty_out(&pty_out).is_empty());
+}
+
+#[test]
+fn osc52_store_invokes_callback_and_query_is_ignored() {
+    let copied: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let pty_out: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+    let cp = copied.clone();
+    let po = pty_out.clone();
+    let callbacks = Callbacks {
+        on_pty_write: Some(Box::new(move |bytes| po.lock().unwrap().extend_from_slice(bytes))),
+        on_clipboard_store: Some(Box::new(move |text| cp.lock().unwrap().push(text.to_string()))),
+        ..Default::default()
+    };
+    let mut term = Terminal::new(80, 24, 0, callbacks).unwrap();
+
+    // BEL-terminated OSC 52 store -> callback fires, no PTY reply
+    term.vt_write(b"\x1b]52;c;aGVsbG8=\x07");
+    // ST-terminated OSC 52 store -> callback fires, no PTY reply
+    term.vt_write(b"\x1b]52;c;d29ybGQ=\x1b\\");
+    assert_eq!(copied.lock().unwrap().as_slice(), &["hello", "world"]);
+    assert!(pty_out.lock().unwrap().is_empty());
+
+    // OSC 52 query (`?`) -> denied (no callback, no PTY reply)
+    term.vt_write(b"\x1b]52;c;?\x07");
+    assert_eq!(copied.lock().unwrap().len(), 2);
+    assert!(pty_out.lock().unwrap().is_empty());
 }
 
 #[test]

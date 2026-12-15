@@ -119,7 +119,7 @@ fn draw_status_bar(app: &mut App, frame: &mut Frame) {
             format!("[{} · ws:{ws_name}{surface_part}] ", app.session_label)
         });
     let label_w = label.chars().count() as u16;
-    if !app.prefix_armed && !app.answer_armed && x + label_w < area.width {
+    if !app.prefix_armed && !app.answer_armed && app.mouse_capture && x + label_w < area.width {
         let style = if let Some(msg) = app.status_message.as_deref() {
             if msg.contains("keys reached the pane") {
                 base.fg(Color::Indexed(244))
@@ -157,6 +157,16 @@ fn draw_status_bar(app: &mut App, frame: &mut Frame) {
             indicator,
             indicator.len(),
             Style::default().bg(Color::Cyan).fg(Color::Black),
+        );
+    } else if !app.mouse_capture {
+        let indicator = " MOUSE OFF (C-b m) ";
+        let x = area.width.saturating_sub(indicator.len() as u16);
+        frame.buffer_mut().set_stringn(
+            x,
+            status_y,
+            indicator,
+            indicator.len(),
+            Style::default().bg(Color::Magenta).fg(Color::White),
         );
     }
 }

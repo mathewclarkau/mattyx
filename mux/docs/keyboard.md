@@ -62,6 +62,8 @@ These defaults come from `Keys::default`.
 | `Alt--` | Shrink the focused split |
 | `Ctrl-b PageUp` | Scroll the active PTY viewport up 10 rows |
 | `Ctrl-b PageDown` | Scroll the active PTY viewport down 10 rows |
+| `Ctrl-b ]` | Paste from the system clipboard or internal copy buffer into the focused pane |
+| `Ctrl-b m` | Toggle mouse capture (off lets the host terminal select & copy natively) |
 | `Ctrl-b d` | Detach the TUI; the session daemon keeps running |
 
 The screen bindings intentionally use tmux verbs: `c` creates a screen, `n` and `p` switch screens, `&` closes a screen, and `,` renames a screen. Tabs use `t`, `Tab`, `BackTab`, fixed number selectors, and tab-bar mouse actions.
@@ -73,11 +75,18 @@ These chords are handled by mtyx and do not need the prefix. They are not in the
 | Binding | Action |
 | --- | --- |
 | `Ctrl-Shift-C` or `Cmd-C` | Copy the current selection |
-| `Ctrl-Shift-V` or `Cmd-V` | Paste the system clipboard into the focused pane |
+| `Ctrl-Shift-V` or `Cmd-V` | Paste the system clipboard (or internal buffer) into the focused pane |
+| `Ctrl-b ]` | Prefix paste from the system clipboard or internal buffer (works over SSH without X11/Wayland) |
+| `Ctrl-b m` | Toggle mouse capture on/off (shows `MOUSE OFF (C-b m)` in the status bar) |
 
 Bare `Ctrl-C` is still interrupt for the program in the pane. Bare `Ctrl-V` is still passed through to that program.
 
-Apple Terminal.app does not send `Cmd` or `Ctrl-Shift` to the program. `Cmd-C` and `Cmd-V` are Terminal.app menu shortcuts, and `Ctrl-Shift-C` / `Ctrl-Shift-V` beep because Terminal.app has no binding for them. Drag to select instead: mtyx writes the text with `pbcopy`, and `Cmd-V` pastes it. Hold Option while dragging to make a native Terminal.app selection that `Cmd-C` can copy.
+When copying, `mtyx` saves the text in an in-memory buffer, emits an ST-terminated OSC 52 sequence (`\x1b]52;c;<b64>\x1b\\`, wrapped in `tmux`/`screen` DCS passthrough when nested), and falls back to local system clipboard tools (`pbcopy`, `wl-copy`, `xclip`). Over headless SSH where no local clipboard tool is available, the toast notes `(OSC 52; C-b ] to paste, C-b m for host select)` so you know whether the host terminal received it.
+
+Apple Terminal.app does not implement OSC 52 and does not send `Cmd` or `Ctrl-Shift` to the program (`Cmd-C` / `Cmd-V` are Terminal.app shortcuts, and `Ctrl-Shift-C` / `Ctrl-Shift-V` beep). When running `mtyx` locally on macOS, drag-select writes via `pbcopy` and `Cmd-V` pastes it. Over SSH from Apple Terminal.app:
+
+- **To copy back to your Mac:** hold `Option` while dragging, or press `Ctrl-b m` to toggle mouse capture off, select natively in Terminal.app, and press `Cmd-C`. Alternatively, run `mtyx` locally on macOS (`mtyx --machine <host>` or SSH from inside a local `mtyx` pane): `mtyx` forwards child OSC 52 writes (`clipboard-store`) through to `pbcopy`. Or use an OSC 52-capable host terminal (Ghostty, iTerm2, WezTerm, Kitty, Alacritty).
+- **To paste inside the remote session:** press `Ctrl-b ]`, middle-click, or right-click → `Paste` for text copied inside `mtyx`; use `Cmd-V` to paste from your Mac's clipboard into the remote shell.
 
 ## Modeless Alt Layer
 
@@ -142,6 +151,8 @@ resize-grow
 resize-shrink
 scroll-up
 scroll-down
+paste
+toggle-mouse
 detach
 ```
 

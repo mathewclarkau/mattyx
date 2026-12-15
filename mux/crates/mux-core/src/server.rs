@@ -3489,6 +3489,11 @@ fn handle_command(
                             "title": title,
                             "body": body,
                         }),
+                        MuxEvent::ClipboardStore { surface, text } => json!({
+                            "event": "clipboard-store",
+                            "surface": surface,
+                            "text": text,
+                        }),
                     };
                     if writer.send(&value).is_err() {
                         break;

@@ -1360,3 +1360,33 @@ fn attach_surface_and_vt_state_replay_match_read_screen() {
         "attach-surface vt-state replay must match read-screen"
     );
 }
+
+#[test]
+fn osc52_clipboard_store_emits_event_on_subscribe_stream() {
+    let server = mux_with_command(
+        "wire-osc52",
+        vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "IFS= read -r _; printf '\\033]52;c;aGVsbG8=\\007'; exec cat".into(),
+        ],
+    );
+    let mut events = subscribe_events(&server.sock, 112);
+
+    let wb = rpc(
+        &server.sock,
+        json!({
+            "id": 113,
+            "cmd": "write-bytes",
+            "surface": server.surface,
+            "bytes": base64::engine::general_purpose::STANDARD.encode(b"\n"),
+        }),
+    );
+    assert_envelope(&wb, 113);
+
+    let event =
+        read_event_until(&mut events, |value| value["event"].as_str() == Some("clipboard-store"));
+    assert_key_set(&event, &["event", "surface", "text"]);
+    assert_eq!(event["surface"], json!(server.surface));
+    assert_eq!(event["text"], json!("hello"));
+}
