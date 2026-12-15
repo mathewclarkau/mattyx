@@ -1,7 +1,7 @@
 //! Terminal multiplexer core.
 //!
 //! Owns the workspace → screen → pane → tab tree and each tab's runtime
-//! (a PTY child whose output feeds a libghostty-vt terminal). A workspace
+//! (a PTY child whose output feeds a mux-vt terminal). A workspace
 //! holds screens; each screen is a binary split tree of panes; each pane
 //! holds one or more tabs, and each tab is a [`Surface`]. Frontends (the
 //! bundled TUI, or the mtyx app over the control socket) subscribe to
@@ -82,7 +82,7 @@ pub use surface::{
 };
 pub use worktree::WorktreeRecord;
 
-pub use ghostty_vt::Rgb;
+pub use mux_vt::Rgb;
 
 pub type SurfaceId = u64;
 pub type PaneId = u64;

@@ -4,7 +4,7 @@
 //! remote one over the control socket (`Session::Remote`). Remote
 //! surfaces are mirrored locally: the server sends a VT replay of each
 //! surface's state followed by the live pty stream, and the client feeds
-//! both into its own ghostty terminal. Rendering, key encoding, and mode
+//! both into its own mux-vt terminal. Rendering, key encoding, and mode
 //! queries then work identically in both cases.
 
 mod daemon;
@@ -19,7 +19,7 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 
-use ghostty_vt::{RenderState, Terminal};
+use mux_vt::{RenderState, Terminal};
 use mux_core::{
     BrowserFrame, BrowserStatus, DefaultColors, Mux, MuxEvent, PaneId, ScreenId, SplitDir, Surface,
     SurfaceId, SurfaceKind, WorkspaceId,
@@ -487,14 +487,14 @@ impl SurfaceHandle {
         }
     }
 
-    pub fn snapshot(&self, rs: &mut RenderState) -> ghostty_vt::Result<()> {
+    pub fn snapshot(&self, rs: &mut RenderState) -> mux_vt::Result<()> {
         match self {
             SurfaceHandle::Local(surface) => surface.snapshot(rs),
             SurfaceHandle::Remote(surface, _) if surface.kind == SurfaceKind::Pty => {
                 rs.update(&mut surface.term.lock().unwrap())
             }
             SurfaceHandle::Remote(_, _) | SurfaceHandle::RemoteBrowserUnsupported => {
-                Err(ghostty_vt::Error::InvalidValue)
+                Err(mux_vt::Error::InvalidValue)
             }
         }
     }

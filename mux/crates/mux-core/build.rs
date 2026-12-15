@@ -66,9 +66,9 @@ fn resolve_version() -> String {
         return normalise(&explicit);
     }
     let fallback = || env("CARGO_PKG_VERSION").unwrap_or_else(|| "unknown".to_string());
-    // Match only `v<digit>*` semver release tags so auxiliary artifact tags
-    // (such as `ghostty-vt-*` from #238) never displace the leading semver
-    // triple invariant pinned by `version_is_not_the_stale_placeholder`.
+    // Match only `v<digit>*` semver release tags so auxiliary non-release
+    // tags never displace the leading semver triple invariant pinned by
+    // `version_is_not_the_stale_placeholder`.
     let mut version = match git(&["describe", "--tags", "--match", "v[0-9]*"]) {
         Some(described) => normalise(&described),
         // No tag in reach. Keep the manifest triple as the floor and
@@ -91,11 +91,9 @@ fn normalise(raw: &str) -> String {
     trimmed.strip_prefix('v').unwrap_or(trimmed).to_string()
 }
 
-/// `--ignore-submodules` is load-bearing: `scripts/bootstrap.sh` applies
-/// `patches/*.patch` into the `ghostty` submodule on every checkout, so
-/// a plain `git describe --dirty` would mark *every* build — including a
-/// clean CI build from a pristine tag — as dirty. Only our own tracked
-/// files count as a local modification.
+/// `--ignore-submodules` avoids marking builds dirty when an
+/// uninitialized/untracked directory or local submodule state is
+/// present. Only our own tracked files count as a local modification.
 fn is_dirty() -> bool {
     match git(&["status", "--porcelain", "--untracked-files=no", "--ignore-submodules=all"]) {
         Some(out) => !out.is_empty(),

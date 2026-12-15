@@ -7,7 +7,7 @@ publish.workspace = true
 description = "Terminal multiplexer core: workspaces, tabs, panes, PTY runtime, control socket"
 
 [dependencies]
-ghostty-vt.workspace = true
+mux-vt.workspace = true
 mux-cdp.workspace = true
 portable-pty.workspace = true
 serde.workspace = true

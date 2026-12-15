@@ -1,8 +1,0 @@
-[package]
-name = "ghostty-vt-sys"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-publish.workspace = true
-description = "Raw FFI bindings to prebuilt libghostty-vt static archives"
-links = "ghostty-vt"

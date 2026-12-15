@@ -5,14 +5,14 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
-description = "mattyx: tmux-like terminal multiplexer TUI backed by libghostty-vt"
+description = "mattyx: agent-aware terminal multiplexer TUI"
 
 [[bin]]
 name = "mtyx"
 path = "src/main.rs"
 
 [dependencies]
-ghostty-vt.workspace = true
+mux-vt.workspace = true
 mux-core.workspace = true
 ratatui.workspace = true
 crossterm.workspace = true

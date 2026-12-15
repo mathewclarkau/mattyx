@@ -1,5 +1,5 @@
 {
-  description = "mattyx (mtyx): agent-aware terminal multiplexer backed by libghostty-vt";
+  description = "mattyx (mtyx): pure-Rust agent-aware terminal multiplexer";
 
   inputs = {
     # Pinned to a specific nixos-unstable commit (2026-09-10) whose default
@@ -19,47 +19,8 @@
       ];
       forAllSystems = lib.genAttrs supportedSystems;
 
-      # Prebuilt `libghostty-vt` static archives published by
-      # `.github/workflows/vt-libs.yml` (#238/#239/#241). Fetched as pure
-      # fixed-output derivations so `nix build` runs fully sandboxed with
-      # neither a Zig toolchain nor clang/libclang.
-      vtReleaseTag = "ghostty-vt-a78fe53ef-1";
-      vtBaseUrl = "https://github.com/mathewclarkau/mattyx/releases/download/${vtReleaseTag}";
-      vtLibSources = {
-        "x86_64-linux" = {
-          assetName = "libghostty-vt-x86_64-unknown-linux-gnu.a";
-          sha256 = "cb5fb7d2cce18fb036fbdee2846c5b7c362e5fa1565cef3e0a239c53c24ee05e";
-        };
-        "aarch64-linux" = {
-          assetName = "libghostty-vt-aarch64-unknown-linux-gnu.a";
-          sha256 = "bcf57a216b4241e2dfeabc7278a148d1007a0a80bdc1ebc6395bfc9d1005a163";
-        };
-        "aarch64-darwin" = {
-          assetName = "libghostty-vt-aarch64-apple-darwin.a";
-          sha256 = "0b51e546c0e2d9a977ee035741d527369251d497933bdc019324a0d702b2b9d1";
-        };
-        "x86_64-darwin" = {
-          assetName = "libghostty-vt-x86_64-apple-darwin.a";
-          sha256 = "50bec957cecee7123db76062497c26fb38c251ddfdf55b79256eebd5e7f009e4";
-        };
-      };
-
-      mkVtLibDir = pkgs:
-        let
-          meta = vtLibSources.${pkgs.stdenv.hostPlatform.system};
-          archive = pkgs.fetchurl {
-            url = "${vtBaseUrl}/${meta.assetName}";
-            inherit (meta) sha256;
-          };
-        in
-        pkgs.runCommandLocal "mattyx-vt-lib-${vtReleaseTag}" { } ''
-          mkdir -p "$out"
-          ln -s "${archive}" "$out/${meta.assetName}"
-        '';
-
       mkMattyx = pkgs:
         let
-          vtLibDir = mkVtLibDir pkgs;
           # Version comes from the release tag only (AGENTS.md / issue #71).
           mtyxVersion =
             let
@@ -98,7 +59,6 @@
 
           buildAndTestSubdir = "crates/mux-tui";
 
-          MTYX_VT_LIB_DIR = "${vtLibDir}";
           MTYX_VERSION = mtyxVersion;
 
           # Integration tests spawn PTYs/sockets that are tested in CI outside
@@ -106,7 +66,7 @@
           doCheck = false;
 
           meta = with lib; {
-            description = "Agent-aware terminal multiplexer backed by libghostty-vt";
+            description = "Pure-Rust agent-aware terminal multiplexer";
             homepage = "https://github.com/mathewclarkau/mattyx";
             license = licenses.gpl3Plus;
             mainProgram = "mtyx";

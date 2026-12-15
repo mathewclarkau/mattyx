@@ -11,23 +11,22 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
-use ghostty_vt::{Callbacks, RenderState, Terminal};
 use mux_core::{
     platform::transport, AgentReport, AgentState, AgentStateSource, BrowserFrame, BrowserSource,
     BrowserStatus, DefaultColors, MuxEvent, Rgb, SurfaceId, SurfaceKind,
 };
+use mux_vt::{Callbacks, RenderState, Terminal};
 use serde_json::{json, Value};
 
 use super::tree::{parse_tree, TreeView};
 
 /// Issue #88 bumped the protocol to 7 (input-ACK capability for
 /// confirmed `send`); the attach client itself does not use confirmed
-/// input but pins the shipped-together version. Issue #140 bumped to 8:
-/// `agent-state-changed` now carries the `heuristic` source tier, and
-/// the event parser below REQUIRES a parseable `source` — an older
-/// client would silently drop every heuristic event, so mismatched
-/// peers fail loudly at attach instead.
-const SUPPORTED_PROTOCOL_VERSION: u64 = 8;
+/// input but pins the shipped-together version. Issue #140 bumped to 8
+/// (`heuristic` agent-state source). Issue #242 bumps to 9 for the
+/// pure-Rust `mux-vt` attach replay cutover so mismatched peers fail
+/// loudly at attach instead of replaying across distinct VT engines.
+const SUPPORTED_PROTOCOL_VERSION: u64 = 9;
 #[derive(Clone)]
 struct RemoteBrowserFrame {
     frame: BrowserFrame,
@@ -229,9 +228,7 @@ impl RemoteSession {
         }
         let protocol = ident.get("protocol").and_then(|v| v.as_u64()).unwrap_or(0);
         if protocol != SUPPORTED_PROTOCOL_VERSION {
-            anyhow::bail!(
-                "unsupported mtyx protocol {protocol}; this client requires protocol 8 because heuristic agent-state reports must parse on both ends; restart the mtyx server"
-            );
+            anyhow::bail!("{}", protocol_mismatch_error(protocol));
         }
         session.request(json!({"cmd": "subscribe"}))?;
         Ok(session)
@@ -697,12 +694,24 @@ fn parse_browser_frame(value: &Value) -> Option<RemoteBrowserFrame> {
     })
 }
 
+fn protocol_mismatch_error(protocol: u64) -> String {
+    if protocol < SUPPORTED_PROTOCOL_VERSION {
+        format!(
+            "unsupported mtyx protocol {protocol}; this client requires protocol {SUPPORTED_PROTOCOL_VERSION} (server is older — restart the mtyx server)"
+        )
+    } else {
+        format!(
+            "unsupported mtyx protocol {protocol}; this client requires protocol {SUPPORTED_PROTOCOL_VERSION} (client is older — upgrade or restart the mtyx client)"
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::Mutex;
 
-    use ghostty_vt::{Callbacks, Terminal};
+    use mux_vt::{Callbacks, Terminal};
     use serde_json::json;
 
     use super::*;
@@ -816,5 +825,86 @@ mod tests {
         assert_eq!(req["surface"], json!(7));
         assert_eq!(req["bytes"], json!("aGVsbG8="));
         assert_eq!(req["origin"], json!("operator-hatch"));
+    }
+
+    #[test]
+    fn protocol_mismatch_error_mentions_older_server_and_supported_version() {
+        let msg = protocol_mismatch_error(8);
+        assert!(msg.contains("protocol 8"), "got: {msg}");
+        assert!(msg.contains("requires protocol 9"), "got: {msg}");
+        assert!(msg.contains("server is older"), "got: {msg}");
+        assert!(msg.contains("restart the mtyx server"), "got: {msg}");
+    }
+
+    #[test]
+    fn protocol_mismatch_error_mentions_older_client_and_supported_version() {
+        let msg = protocol_mismatch_error(10);
+        assert!(msg.contains("protocol 10"), "got: {msg}");
+        assert!(msg.contains("requires protocol 9"), "got: {msg}");
+        assert!(msg.contains("client is older"), "got: {msg}");
+        assert!(msg.contains("upgrade or restart the mtyx client"), "got: {msg}");
+    }
+
+    #[cfg(unix)]
+    fn assert_connect_rejects_protocol(protocol: u64) -> String {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        static NEXT_SOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = NEXT_SOCK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "mtyx-proto-test-{}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("mux.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(req["cmd"], json!("identify"));
+            let id = req["id"].as_u64().unwrap_or(1);
+            let reply = json!({
+                "id": id,
+                "ok": true,
+                "data": {
+                    "app": "mtyx",
+                    "protocol": protocol,
+                }
+            });
+            writeln!(stream, "{reply}").unwrap();
+            stream.flush().unwrap();
+        });
+
+        let err = match RemoteSession::connect(&sock) {
+            Ok(_) => panic!("expected protocol {protocol} to be rejected"),
+            Err(err) => err.to_string(),
+        };
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        err
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn connect_rejects_older_protocol_with_direction_aware_error() {
+        let msg = assert_connect_rejects_protocol(8);
+        assert!(msg.contains("protocol 8"), "got: {msg}");
+        assert!(msg.contains("requires protocol 9"), "got: {msg}");
+        assert!(msg.contains("older"), "got: {msg}");
+        assert!(msg.contains("restart the mtyx server"), "got: {msg}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn connect_rejects_newer_protocol_with_direction_aware_error() {
+        let msg = assert_connect_rejects_protocol(10);
+        assert!(msg.contains("protocol 10"), "got: {msg}");
+        assert!(msg.contains("requires protocol 9"), "got: {msg}");
+        assert!(msg.contains("client is older"), "got: {msg}");
     }
 }

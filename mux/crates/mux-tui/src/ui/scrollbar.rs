@@ -1,4 +1,4 @@
-use ghostty_vt::Scrollbar;
+use mux_vt::Scrollbar;
 
 /// Thumb position and length (in track cells) for a scrollbar state.
 pub(crate) fn thumb_geometry(sb: &Scrollbar, track_height: u16) -> (u16, u16) {

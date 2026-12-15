@@ -520,7 +520,7 @@ CLI mapping:
 | status | implemented   |
 | since  | protocol 5    |
 
-Returns the current plain-text viewport of a PTY surface. The text is produced by the Ghostty VT terminal state and does not include prior scrollback beyond the current screen.
+Returns the current plain-text viewport of a PTY surface. The text is produced by the `mux-vt` terminal state and does not include prior scrollback beyond the current screen.
 
 Params:
 
@@ -568,7 +568,7 @@ Example:
 | status | implemented |
 | since  | protocol 5  |
 
-Returns a one-shot base64 VT replay for a PTY surface, including the current screen, styles, cursor, modes, palette, keyboard protocol state, charsets, and tabstops. Replaying this data into a fresh Ghostty VT terminal reproduces the surface state at the time of the snapshot.
+Returns a one-shot base64 VT replay for a PTY surface, including the current screen, styles, cursor, modes, palette, keyboard protocol state, charsets, and tabstops. Replaying this data into a fresh `mux-vt` terminal reproduces the surface state at the time of the snapshot.
 
 Params:
 
@@ -2286,7 +2286,7 @@ Example:
 | status | proposed            |
 | since  | proposed protocol 6 |
 
-Sends named key chords to a surface without requiring callers to hand-encode escape sequences. PTY surfaces use the same Ghostty key encoder as the TUI, synced to the surface terminal modes. Browser surfaces translate supported keys to CDP keyboard input when the browser runtime is local.
+Sends named key chords to a surface without requiring callers to hand-encode escape sequences. PTY surfaces use the same `mux-vt` key encoder as the TUI, synced to the surface terminal modes. Browser surfaces translate supported keys to CDP keyboard input when the browser runtime is local.
 
 Params:
 

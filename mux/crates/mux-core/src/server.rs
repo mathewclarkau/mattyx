@@ -116,7 +116,8 @@
 //! `reload-config` emits [`MuxEvent::ConfigReloadRequested`]; the title
 //! verbs emit [`MuxEvent::WindowTitleRequested`]; PTY viewport moves
 //! emit [`MuxEvent::ScrollChanged`] on `subscribe` streams. All three
-//! events are additive, so `PROTOCOL_VERSION` stays 8; peers discover
+//! events are additive (introduced in protocol 8 without a bump; current
+//! `PROTOCOL_VERSION` is 9); peers discover
 //! the verbs through the `identify` capability keys `reload-config`,
 //! `window-title` and `scroll-changed`.
 
@@ -144,13 +145,15 @@ use crate::{
 /// silently drops the whole `agent-state-changed` event otherwise, so a
 /// bump makes mismatched peers fail loudly at attach instead of losing
 /// state updates. 7 added the `input-ack` capability (confirmed/receipted
-/// `send`, issue #88); see the module docs. The `osc7501` agent-state
+/// `send`, issue #88); 8 covered the pre-pure-Rust VT engine; 9 cuts over
+/// `attach-surface` / `vt-state` replay streams to the pure-Rust `mux-vt`
+/// engine (issue #242). The `osc7501` agent-state
 /// source (issue #176) deliberately adds NO bump: it extends the
 /// `source` vocabulary and advertises the additive `osc7501` capability
 /// key instead (peers discover it via the `identify` capabilities
 /// record; pre-#176 remote binaries silently drop `agent-state-changed`
 /// events whose `source` they cannot parse).
-pub const PROTOCOL_VERSION: u32 = 8;
+pub const PROTOCOL_VERSION: u32 = 9;
 
 /// Issue #88: hard cap on a CONFIRMED send payload (bytes of `text` plus
 /// decoded `bytes`, before the optional CR / shell-sanitisation prefix).
@@ -988,13 +991,10 @@ enum Command {
     /// Alternate-screen boundary: when the target app uses the VT
     /// alternate screen (full-screen agent UIs), `recent`/
     /// `recent-unwrapped` return the same visible viewport as `visible`
-    /// — the ghostty alternate screen is created with
-    /// `max_scrollback = 0` (ghostty/src/terminal/Terminal.zig:2994) and
-    /// its `PageList::scrollbar()` is viewport-only (PageList.zig:2989),
-    /// and the ghostty C API only exposes the active screen. Paging
-    /// alt-screen history needs a ghostty VT change (nonzero alt
-    /// `max_scrollback` + a non-active-screen accessor); mux deliberately
-    /// stops at that boundary.
+    /// — `mux-vt` / `alacritty_terminal` allocates the alternate screen
+    /// with zero scrollback history (`history_size == 0`) and only
+    /// exposes the active screen's history; mux deliberately stops at
+    /// that boundary.
     AgentRead {
         target: String,
         #[serde(default)]

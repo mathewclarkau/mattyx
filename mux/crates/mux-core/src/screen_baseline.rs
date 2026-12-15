@@ -21,9 +21,10 @@
 //!   typed command onto), a row a full-screen app repainted, or the first
 //!   appended row — all new output, and everything above it is exactly the
 //!   pre-verb screen.
-//! * History can only shrink: libghostty-vt caps scrollback by bytes and
-//!   prunes it a whole page at a time from the top, which shifts every row
-//!   down by that page's row count. A mismatch inside the history region is
+//! * History evicts from the top once `max_scrollback` lines are retained:
+//!   `mux-vt` caps scrollback by line count and evicts the oldest row from
+//!   the top as each new row scrolls past the cap, shifting every retained
+//!   row up by the evicted count. A mismatch inside the history region is
 //!   re-aligned by looking for the smallest shift whose history rows hash to
 //!   the same value as the current dump's prefix (O(1) range hashes keep
 //!   that linear in the history depth, and it only runs once a shift is
@@ -181,7 +182,7 @@ fn line_hash(line: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::ScreenBaseline;
-    use ghostty_vt::{Callbacks, Terminal};
+    use mux_vt::{Callbacks, Terminal};
 
     fn dump(term: &mut Terminal) -> (String, usize) {
         let history = term.scrollback_rows();
@@ -198,8 +199,7 @@ mod tests {
         baseline.new_output(&text, history).map(str::to_owned)
     }
 
-    /// mux's default scrollback budget; wide rows make libghostty-vt's
-    /// pages hold few rows, so a few hundred lines fill and prune them.
+    /// mux's default 10,000-line scrollback budget.
     fn terminal(cols: u16, rows: u16) -> Terminal {
         Terminal::new(cols, rows, 10_000, Callbacks::default()).unwrap()
     }
@@ -293,48 +293,35 @@ mod tests {
         );
     }
 
-    /// Write `lineNNNN` rows until libghostty-vt has pruned a page at
-    /// least once (so the next prune is one page away), then park a
-    /// prompt; returns the scrollbar total to watch for the next drop.
-    fn fill_history(term: &mut Terminal) -> (u64, usize) {
-        let (mut total, mut prunes) = (0, 0);
-        for i in 0..3000 {
+    /// Fill a 500-line-capped terminal past capacity so the ring buffer has
+    /// already evicted oldest lines and every subsequent newline evicts from
+    /// the top, then park a prompt.
+    fn fill_capped_history(cols: u16, rows: u16, cap: usize) -> Terminal {
+        let mut term = Terminal::new(cols, rows, cap, Callbacks::default()).unwrap();
+        let to_write = cap + rows as usize + 50;
+        for i in 0..to_write {
             term.vt_write(format!("line{i:04}\r\n").as_bytes());
-            let sb = term.scrollbar().unwrap();
-            prunes += usize::from(sb.total < total);
-            total = sb.total;
-            if prunes > 0 && i > 600 {
-                break;
-            }
         }
-        assert!(prunes > 0, "scrollback never pruned; enlarge the line count");
+        assert_eq!(term.scrollback_rows(), cap, "scrollback must reach the line cap");
         term.vt_write(b"$ ");
-        (total, prunes)
+        term
     }
 
     #[test]
     fn pruned_history_is_realigned() {
-        // libghostty-vt prunes whole pages from the top once the byte
-        // budget is full, which shifts every retained row down.
-        let mut term = terminal(80, 4);
-        let (mut total, mut prunes) = fill_history(&mut term);
+        // Once `max_scrollback` lines are full, each new scrolled line evicts
+        // the oldest row from the top of the ring buffer, shifting retained
+        // history rows by the evicted count.
+        let mut term = fill_capped_history(80, 4, 500);
         let baseline = capture(&mut term);
         let (before, _) = dump(&mut term);
-        // Write until the next prune shifts the history under the wait, then
-        // a margin that stays well short of the prune after it.
-        let mut written = 0;
-        while prunes == 1 && written < 3000 {
-            term.vt_write(format!("post{written:04}\r\n").as_bytes());
-            let sb = term.scrollbar().unwrap();
-            prunes += usize::from(sb.total < total);
-            total = sb.total;
-            written += 1;
+        // Write 120 new lines (< 500 cap) so 120 oldest rows are evicted while
+        // 380 pre-snapshot rows remain for `realign` to lock onto.
+        let written = 120usize;
+        for i in 0..written {
+            term.vt_write(format!("post{i:04}\r\n").as_bytes());
         }
-        assert_eq!(prunes, 2, "no prune happened during the wait");
-        for _ in 0..100 {
-            term.vt_write(format!("post{written:04}\r\n").as_bytes());
-            written += 1;
-        }
+        assert_eq!(term.scrollback_rows(), 500);
         let last = format!("post{:04}", written - 1);
         let scope = new_output(&baseline, &mut term).unwrap();
         assert!(
@@ -350,12 +337,11 @@ mod tests {
 
     #[test]
     fn fully_pruned_snapshot_scopes_to_the_whole_dump() {
-        // Keep writing until the prunes have consumed every snapshot row:
+        // Keep writing until eviction has consumed every snapshot row:
         // whatever is on screen was all written after the snapshot.
-        let mut term = terminal(80, 4);
-        fill_history(&mut term);
+        let mut term = fill_capped_history(80, 4, 500);
         let baseline = capture(&mut term);
-        for i in 0..3000 {
+        for i in 0..800 {
             term.vt_write(format!("post{i:04}\r\n").as_bytes());
         }
         let (text, history) = dump(&mut term);
@@ -366,7 +352,7 @@ mod tests {
         );
         let scope = baseline.new_output(&text, history).unwrap();
         assert_eq!(scope, text);
-        assert!(scope.ends_with("post2999"));
+        assert!(scope.ends_with("post0799"));
     }
 
     #[test]

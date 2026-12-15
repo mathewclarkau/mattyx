@@ -1,6 +1,6 @@
 # Quickstart
 
-**`mtyx`** (`mattyx`) is an agent-aware terminal multiplexer backed by `libghostty-vt`. It runs on Linux, macOS (`aarch64` and `x86_64`), and Windows (ConPTY), and exposes every workspace, pane, and coding agent over a versioned JSON-Lines control socket (protocol v8).
+**`mtyx`** (`mattyx`) is a pure-Rust agent-aware terminal multiplexer. It runs on Linux, macOS (`aarch64` and `x86_64`), and Windows (ConPTY), and exposes every workspace, pane, and coding agent over a versioned JSON-Lines control socket (protocol v9).
 
 ## 1. Install `mtyx`
 
@@ -30,7 +30,7 @@ mtyx update --check   # check for a newer release without downloading
 ### Build from source
 
 ```bash
-git clone --recurse-submodules https://github.com/mathewclarkau/mattyx.git
+git clone https://github.com/mathewclarkau/mattyx.git
 cd mattyx
 ./scripts/bootstrap.sh
 ln -sf "$(pwd)/mux/target/release/mtyx" ~/.local/bin/mtyx

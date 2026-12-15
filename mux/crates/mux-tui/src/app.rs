@@ -22,7 +22,7 @@ use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use crossterm::ExecutableCommand;
-use ghostty_vt::{KeyEncoder, RenderState, Screen};
+use mux_vt::{KeyEncoder, RenderState, Screen};
 use mux_core::{
     layout_screen_with_zoom, split_for_pane_edge, split_sides, BrowserSource, BrowserStatus, MuxEvent,
     PaneId, Rect, SplitDir, SplitEdge, SurfaceId, SurfaceKind, WorkspaceId,
@@ -2387,7 +2387,7 @@ impl App {
         // Note: shift+enter is handled by the ghostty keybind
         // `shift+enter=text:\x0a` (in ~/.config/ghostty/config), which
         // sends a raw 0x0A byte. crossterm in raw mode maps 0x0A to
-        // Ctrl+J, which the ghostty VT encoder re-encodes as \n — TUIs
+        // Ctrl+J, which the mux-vt key encoder re-encodes as \n — TUIs
         // like opencode bind ctrl+j to "insert newline". We can't
         // intercept shift+enter at the KeyEvent level because crossterm
         // 0.28.1 doesn't parse ghostty's \x1b[27;2;13~ (modifyOtherKeys)
