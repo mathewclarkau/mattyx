@@ -12,7 +12,6 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use base64::Engine;
 use crossterm::event::{
     DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
     EnableFocusChange, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
@@ -173,6 +172,8 @@ pub enum MenuAction {
     BrowserEditUrl(PaneId),
     BrowserCopyUrl(PaneId),
     BrowserActivate(PaneId),
+    CopySelection,
+    Paste(PaneId),
     RenameTab(PaneId),
     CopyTabId(PaneId),
     CopyPaneId(PaneId),
@@ -198,6 +199,8 @@ impl MenuAction {
             MenuAction::BrowserEditUrl(_) => "Edit URL",
             MenuAction::BrowserCopyUrl(_) => "Copy URL",
             MenuAction::BrowserActivate(_) => "Show in Chrome",
+            MenuAction::CopySelection => "Copy",
+            MenuAction::Paste(_) => "Paste",
             MenuAction::RenameTab(_) => "Rename tab",
             MenuAction::CopyTabId(_) => "Copy tab id",
             MenuAction::CopyPaneId(_) => "Copy pane id",
@@ -431,6 +434,8 @@ pub struct App {
     pub pane_areas: Vec<PaneArea>,
     pub prefix_armed: bool,
     pub answer_armed: bool,
+    pub mouse_capture: bool,
+    pub internal_clipboard: Option<String>,
     pub consumption_watch: Option<ConsumptionWatch>,
     pub session_label: String,
     pub sidebar_visible: bool,
@@ -743,6 +748,8 @@ pub fn run(
         pane_areas: Vec::new(),
         prefix_armed: false,
         answer_armed: false,
+        mouse_capture: true,
+        internal_clipboard: None,
         consumption_watch: None,
         session_label,
         sidebar_visible: true,
@@ -1138,6 +1145,10 @@ impl App {
                 self.write_window_title(&title)?;
                 Ok(RenderAction::None)
             }
+            AppEvent::Mux(MuxEvent::ClipboardStore { text, .. }) => {
+                self.copy_text_to_clipboard(&text);
+                Ok(RenderAction::None)
+            }
             AppEvent::Mux(_) => Ok(RenderAction::Draw),
             AppEvent::Input(Event::Key(key)) => {
                 if key.kind != KeyEventKind::Release {
@@ -1151,25 +1162,7 @@ impl App {
             }
             AppEvent::Input(Event::Paste(text)) => {
                 self.reassert_visible_surface_sizes();
-                if let Some(prompt) = self.prompt.as_mut() {
-                    prompt.input.insert_str(&text);
-                    Ok(RenderAction::Draw)
-                } else if let Some(help) = self.help.as_mut() {
-                    help.input.insert_str(&text);
-                    help.cursor = 0;
-                    help.scroll = 0;
-                    Ok(RenderAction::Draw)
-                } else if let Some(finder) = self.finder.as_mut() {
-                    finder.input.insert_str(&text);
-                    Ok(RenderAction::Draw)
-                } else if let Some(state) = self.omnibar.as_mut() {
-                    clear_omnibar_selection(state);
-                    state.input.insert_str(&text);
-                    Ok(RenderAction::Draw)
-                } else {
-                    self.paste(&text);
-                    Ok(RenderAction::None)
-                }
+                Ok(self.paste_into_active_target(&text))
             }
             AppEvent::Input(Event::FocusGained) => {
                 self.reassert_visible_surface_sizes();
@@ -1659,6 +1652,14 @@ impl App {
             }
             Action::Answer => {
                 self.answer_armed = true;
+                return Ok(RenderAction::Draw);
+            }
+            Action::Paste => {
+                self.paste_from_clipboard();
+                return Ok(RenderAction::Draw);
+            }
+            Action::ToggleMouse => {
+                self.toggle_mouse_capture();
                 return Ok(RenderAction::Draw);
             }
         }
@@ -2209,8 +2210,7 @@ impl App {
         else {
             return;
         };
-        self.copy_text_to_clipboard(&url);
-        self.show_toast("Copied URL".to_string());
+        self.copy_with_toast(&url, "Copied URL");
     }
 
     fn activate_menu(&mut self, action: MenuAction) -> anyhow::Result<()> {
@@ -2267,6 +2267,17 @@ impl App {
                 let result =
                     self.browser_handle_for_pane(id).and_then(|handle| handle.browser_activate());
                 self.set_status_from_browser_result(result);
+            }
+            MenuAction::CopySelection => {
+                if let Some(sel) = self.selection.filter(|sel| sel.anchor != sel.head) {
+                    self.copy_selection(sel);
+                } else {
+                    self.show_toast("Nothing selected".to_string());
+                }
+            }
+            MenuAction::Paste(id) => {
+                self.session.focus_pane(id);
+                self.paste_from_clipboard();
             }
             MenuAction::RenameTab(id) => self.open_rename_tab_prompt(Some(id)),
             MenuAction::CopyTabId(id) => {
@@ -2605,6 +2616,13 @@ impl App {
                 self.handle_left_drag(mouse.column, mouse.row)
             }
             MouseEventKind::Up(MouseButton::Left) => self.handle_left_up(mouse.column, mouse.row),
+            MouseEventKind::Down(MouseButton::Middle) => {
+                if let Some(area) = self.pane_area_at(mouse.column, mouse.row).copied() {
+                    self.session.focus_pane(area.pane);
+                }
+                self.paste_from_clipboard();
+                Ok(RenderAction::Draw)
+            }
             MouseEventKind::Down(MouseButton::Right) => {
                 if self.prompt.is_some() {
                     self.shake_frames = 6;
@@ -2770,16 +2788,17 @@ impl App {
     }
 
     fn handle_left_down(&mut self, x: u16, y: u16) -> anyhow::Result<RenderAction> {
-        self.selection = None;
         self.drag = None;
 
         // An open rename dialog captures the click.
         if self.prompt.is_some() {
+            self.selection = None;
             return self.handle_prompt_click(x, y);
         }
 
         // The help overlay sits above the finder and captures every click.
         if self.help.is_some() {
+            self.selection = None;
             return self.handle_help_click(x, y);
         }
 
@@ -2788,19 +2807,25 @@ impl App {
         // overlay chrome or off it leaves the finder open so an errant
         // click does not discard the typed query.
         if self.finder.is_some() {
+            self.selection = None;
             return self.handle_finder_click(x, y);
         }
 
         // An open menu captures the click: activate or dismiss. Clicks on
-        // the border chrome keep it open without activating.
+        // the border chrome keep it open without activating. Preserve the
+        // active selection until after MenuAction::CopySelection runs.
         if let Some(menu) = self.menu.take() {
             if let Some(item) = menu.item_at(x, y) {
                 self.activate_menu(menu.items[item])?;
             } else if menu.rect.contains(x, y) {
                 self.menu = Some(menu); // padding click: keep it open
+            } else {
+                self.selection = None;
             }
             return Ok(RenderAction::Draw);
         }
+
+        self.selection = None;
 
         if let Some((pane, hit)) = self.omnibar_hit_at(x, y) {
             self.session.focus_pane(pane);
@@ -3074,15 +3099,69 @@ impl App {
                 }
             }
             crate::clipboard::ClipboardChord::Paste => {
-                self.selection = None;
-                if let Some(text) = crate::clipboard::read_text() {
-                    self.paste(&text);
-                } else if let Some(payload) = crate::clipboard::image_paste_payload() {
-                    self.paste(&payload);
-                } else {
-                    self.show_toast("Clipboard empty".to_string());
-                }
+                self.paste_from_clipboard();
             }
+        }
+    }
+
+    fn paste_into_active_target(&mut self, text: &str) -> RenderAction {
+        if let Some(prompt) = self.prompt.as_mut() {
+            prompt.input.insert_str(text);
+            RenderAction::Draw
+        } else if let Some(help) = self.help.as_mut() {
+            help.input.insert_str(text);
+            help.cursor = 0;
+            help.scroll = 0;
+            RenderAction::Draw
+        } else if let Some(finder) = self.finder.as_mut() {
+            finder.input.insert_str(text);
+            RenderAction::Draw
+        } else if let Some(state) = self.omnibar.as_mut() {
+            clear_omnibar_selection(state);
+            state.input.insert_str(text);
+            RenderAction::Draw
+        } else {
+            self.paste(text);
+            RenderAction::None
+        }
+    }
+
+    fn paste_from_clipboard(&mut self) -> RenderAction {
+        self.selection = None;
+        if let Some(text) =
+            resolve_paste_text(crate::clipboard::read_text(), self.internal_clipboard.as_deref())
+        {
+            self.paste_into_active_target(&text)
+        } else if let Some(payload) = crate::clipboard::image_paste_payload() {
+            self.paste(&payload);
+            RenderAction::Draw
+        } else {
+            self.show_toast("Clipboard empty".to_string());
+            RenderAction::Draw
+        }
+    }
+
+    fn toggle_mouse_capture(&mut self) {
+        self.mouse_capture = !self.mouse_capture;
+        self.drag = None;
+        let lock = self.stdout_lock.clone();
+        let _guard = lock.lock().unwrap();
+        let mut stdout = std::io::stdout();
+        if self.mouse_capture {
+            let _ = stdout.execute(EnableMouseCapture);
+        } else {
+            let _ = stdout.write_all(TERMINAL_MOUSE_RESET_SEQ);
+            let _ = stdout.execute(DisableMouseCapture);
+        }
+        let _ = stdout.flush();
+        drop(_guard);
+        if self.mouse_capture {
+            self.show_toast("Mouse capture ON".to_string());
+        } else {
+            self.show_toast_for(
+                "Mouse capture OFF — drag & Cmd-C to copy to host (C-b m to restore)".to_string(),
+                Duration::from_millis(3500),
+            );
         }
     }
 
@@ -3098,39 +3177,52 @@ impl App {
         if text.is_empty() {
             return;
         }
-        self.copy_text_to_clipboard(&text);
-        self.show_toast("Copied".to_string());
+        self.copy_with_toast(&text, "Copied");
     }
 
-    fn copy_text_to_clipboard(&self, text: &str) {
-        // OSC 52: write to the host terminal's clipboard. Works over SSH
-        // when the host terminal allows it (ghostty: clipboard-write=allow).
-        let encoded = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+    fn copy_with_toast(&mut self, text: &str, base: &str) {
+        let local_ok = self.copy_text_to_clipboard(text);
+        let msg = copy_toast_message(base, local_ok, crate::clipboard::is_ssh_session());
+        let duration = if local_ok {
+            Duration::from_millis(1500)
+        } else {
+            Duration::from_millis(3500)
+        };
+        self.show_toast_for(msg, duration);
+    }
+
+    fn copy_text_to_clipboard(&mut self, text: &str) -> bool {
+        self.internal_clipboard = Some(text.to_string());
+
+        // OSC 52: write to the host terminal's clipboard (ST-terminated, with
+        // tmux/screen DCS passthrough). Works over SSH when the outer
+        // terminal supports OSC 52.
+        let osc52 = crate::clipboard::format_osc52(text);
         let lock = self.stdout_lock.clone();
         let _guard = lock.lock().unwrap();
         let mut stdout = std::io::stdout();
-        let _ = write!(stdout, "\x1b]52;c;{encoded}\x07");
+        let _ = stdout.write_all(osc52.as_bytes());
         let _ = stdout.flush();
         drop(_guard);
 
-        // Fallback: also write via a system clipboard tool (wl-copy /
-        // xclip). OSC 52 silently fails when mtyx is nested inside
-        // another terminal, run over SSH to a host that doesn't forward
-        // OSC 52, or the host terminal has clipboard-write=deny. Without
-        // this fallback, the "Copied" toast shows but the clipboard is
-        // empty (reported by a contributor on v0.15+).
-        crate::clipboard::write_text(text);
+        // Fallback: also write via a system clipboard tool (pbcopy / wl-copy /
+        // xclip). OSC 52 silently fails in Apple Terminal.app or when the host
+        // denies OSC 52 writes.
+        crate::clipboard::write_text(text)
     }
 
     fn copy_short_id(&mut self, short_id: String) {
-        self.copy_text_to_clipboard(&short_id);
-        self.show_toast(format!("Copied {short_id}"));
+        self.copy_with_toast(&short_id, &format!("Copied {short_id}"));
     }
 
     fn show_toast(&mut self, text: String) {
+        self.show_toast_for(text, Duration::from_millis(1500));
+    }
+
+    fn show_toast_for(&mut self, text: String, duration: Duration) {
         self.toast = Some(Toast {
             text,
-            deadline: Instant::now() + Duration::from_millis(1500),
+            deadline: Instant::now() + duration,
             dismiss_on_key: false,
         });
     }
@@ -3355,6 +3447,10 @@ impl App {
                     items.push(MenuAction::BrowserActivate(area.pane));
                 }
             }
+            if self.selection.is_some_and(|sel| sel.anchor != sel.head) {
+                items.push(MenuAction::CopySelection);
+            }
+            items.push(MenuAction::Paste(area.pane));
             items.extend([
                 MenuAction::RenameTab(area.pane),
                 MenuAction::CopyTabId(area.pane),
@@ -3567,6 +3663,22 @@ fn browser_key_mapping(
     }
 }
 
+fn copy_toast_message(base: &str, local_ok: bool, ssh: bool) -> String {
+    if local_ok {
+        base.to_string()
+    } else if ssh {
+        format!("{base} (OSC 52; C-b ] to paste, C-b m for host select)")
+    } else {
+        format!("{base} (OSC 52; C-b ] to paste)")
+    }
+}
+
+fn resolve_paste_text(system: Option<String>, internal: Option<&str>) -> Option<String> {
+    system
+        .filter(|text| !text.is_empty())
+        .or_else(|| internal.filter(|text| !text.is_empty()).map(str::to_string))
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -3659,5 +3771,33 @@ mod tests {
         assert!(seq.contains("\x1b[?1003l"), "must disable any-event mouse tracking (1003)");
         assert!(seq.contains("\x1b[?1015l"), "must disable urxvt mouse mode (1015)");
         assert!(seq.contains("\x1b[?1006l"), "must disable SGR extended mouse mode (1006)");
+    }
+
+    #[test]
+    fn copy_toast_message_reports_ssh_and_local_fallback_accurately() {
+        assert_eq!(super::copy_toast_message("Copied", true, false), "Copied");
+        assert_eq!(super::copy_toast_message("Copied", true, true), "Copied");
+        assert_eq!(
+            super::copy_toast_message("Copied", false, false),
+            "Copied (OSC 52; C-b ] to paste)"
+        );
+        assert_eq!(
+            super::copy_toast_message("Copied", false, true),
+            "Copied (OSC 52; C-b ] to paste, C-b m for host select)"
+        );
+    }
+
+    #[test]
+    fn resolve_paste_text_prefers_system_clipboard_then_internal_fallback() {
+        assert_eq!(
+            super::resolve_paste_text(Some("sys".to_string()), Some("internal")),
+            Some("sys".to_string())
+        );
+        assert_eq!(
+            super::resolve_paste_text(None, Some("internal")),
+            Some("internal".to_string())
+        );
+        assert_eq!(super::resolve_paste_text(None, Some("")), None);
+        assert_eq!(super::resolve_paste_text(None, None), None);
     }
 }

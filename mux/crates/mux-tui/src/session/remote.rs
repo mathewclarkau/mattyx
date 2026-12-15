@@ -452,6 +452,15 @@ impl RemoteSession {
                     body: body.to_string(),
                 });
             }
+            Some("clipboard-store") => {
+                if let (Some(surface), Some(text)) =
+                    (surface_id(), value.get("text").and_then(|v| v.as_str()))
+                {
+                    if !text.is_empty() && text.len() <= 1024 * 1024 {
+                        self.emit(MuxEvent::ClipboardStore { surface, text: text.to_string() });
+                    }
+                }
+            }
             Some(_) => {}
         }
     }

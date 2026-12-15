@@ -370,6 +370,7 @@ Live subscribed event lines are flat objects keyed by `"event"`:
 {"event":"agent-state-changed","surface":1,"previous":null,"state":"working","source":"hook","session":"abc123","agent":"claude","message":null,"updated_at_ms":1710000000000,"state_seq":7}
 {"event":"agent-state-changed","surface":2,"previous":"working","state":"done","source":"osc7501","session":null,"agent":"my-agent","message":null,"updated_at_ms":1710000000000,"state_seq":9}
 {"event":"osc-notification","surface":3,"title":"","body":"Build failed"}
+{"event":"clipboard-store","surface":3,"text":"copied text"}
 {"event":"notification","surface":3,"id":12,"title":"Build failed","body":"...","timestamp_ms":1710000000000}
 {"event":"config-reload-requested"}
 {"event":"window-title-requested","title":"hello"}
