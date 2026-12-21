@@ -81,7 +81,7 @@ These chords are handled by mtyx and do not need the prefix. They are not in the
 
 Bare `Ctrl-C` is still interrupt for the program in the pane. Bare `Ctrl-V` is still passed through to that program.
 
-When copying, `mtyx` saves the text in an in-memory buffer, emits an ST-terminated OSC 52 sequence (`\x1b]52;c;<b64>\x1b\\`, wrapped in `tmux`/`screen` DCS passthrough when nested), and falls back to local system clipboard tools (`pbcopy`, `wl-copy`, `xclip`). Over headless SSH where no local clipboard tool is available, the toast notes `(OSC 52; C-b ] to paste, C-b m for host select)` so you know whether the host terminal received it.
+When copying, `mtyx` saves the text in an in-memory buffer, emits an ST-terminated OSC 52 sequence (`\x1b]52;c;<b64>\x1b\\`, wrapped in `tmux`/`screen` DCS passthrough when nested), and falls back to local system clipboard tools (`pbcopy`, `wl-copy`, `xclip`). Over headless SSH where no local clipboard tool is available, the toast notes `(OSC 52; C-b ] to paste, C-b m for host select)`. The toast reflects only whether a local clipboard tool succeeded and whether the session is over SSH: OSC 52 is fire-and-forget with no acknowledgement from the host terminal, so `mtyx` cannot report whether the host received the copy.
 
 Apple Terminal.app does not implement OSC 52 and does not send `Cmd` or `Ctrl-Shift` to the program (`Cmd-C` / `Cmd-V` are Terminal.app shortcuts, and `Ctrl-Shift-C` / `Ctrl-Shift-V` beep). When running `mtyx` locally on macOS, drag-select writes via `pbcopy` and `Cmd-V` pastes it. Over SSH from Apple Terminal.app:
 
