@@ -270,6 +270,14 @@ pub fn format_osc52(text: &str) -> String {
 fn format_osc52_for_env(text: &str, in_tmux: bool, in_screen: bool) -> String {
     let encoded = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
     if in_tmux {
+        // Unconditional on purpose for now: tmux forwards this DCS to the
+        // outer terminal only with `allow-passthrough on` (off by default in
+        // tmux >= 3.3). With it off, tmux drops the sequence — and because the
+        // OSC 52 now sits inside a DCS, tmux's own `set-clipboard`
+        // interception no longer sees it either, so a local tmux user can lose
+        // OSC 52 copy where a bare OSC 52 used to work. Probing
+        // `allow-passthrough` (or falling back to the bare sequence) is a
+        // deliberate policy change deferred to a follow-up.
         format!("\x1bPtmux;\x1b\x1b]52;c;{encoded}\x1b\x1b\\\x1b\\")
     } else if in_screen {
         // Screen has no tmux-style ESC-doubling convention, so the inner OSC
