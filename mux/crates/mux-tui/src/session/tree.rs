@@ -84,6 +84,9 @@ pub struct TabView {
     /// cached by `detect-agent`. `None` when never detected or detected
     /// as `unknown` (no badge).
     pub agent_name: Option<String>,
+    /// The last status message reported with the surface's agent report,
+    /// if any (issue #75). Surfaced in the attention inbox and toasts.
+    pub agent_message: Option<String>,
     pub kind: SurfaceKind,
     pub browser_source: Option<BrowserSource>,
     pub browser_frames_stalled: bool,
@@ -186,12 +189,14 @@ impl PaneView {
     }
 
     /// Reported agent state of the active tab, if any.
+    #[allow(dead_code)]
     pub fn active_agent_state(&self) -> Option<AgentState> {
         self.tabs.get(self.active_tab)?.agent_state
     }
 
     /// Source tier of the active tab's applied agent report, if any
     /// (issue #140 AC6).
+    #[allow(dead_code)]
     pub fn active_agent_source(&self) -> Option<AgentStateSource> {
         self.tabs.get(self.active_tab)?.agent_source
     }
@@ -271,6 +276,11 @@ pub fn tree_from_state(state: &State) -> TreeView {
                         .and_then(|s| s.detected_agent())
                         .filter(|d| !d.is_unknown())
                         .map(|d| d.agent),
+                    agent_message: state
+                        .surfaces
+                        .get(sid)
+                        .and_then(|s| s.agent_report())
+                        .and_then(|r| r.message.clone()),
                     kind: state.surfaces.get(sid).map(|s| s.kind()).unwrap_or(SurfaceKind::Pty),
                     browser_source: state.surfaces.get(sid).and_then(|s| s.browser_source()),
                     browser_frames_stalled: state
@@ -398,6 +408,10 @@ fn parse_pane(value: &Value) -> Option<PaneView> {
                                 .map(|s| s.to_string()),
                             agent_name: tab
                                 .get("agent_name")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string()),
+                            agent_message: tab
+                                .get("agent_message")
                                 .and_then(|v| v.as_str())
                                 .map(|s| s.to_string()),
                             kind: match tab.get("kind").and_then(|v| v.as_str()) {
@@ -710,6 +724,8 @@ mod tests {
         let tree = parse_tree(&data);
         let tabs = &tree.workspaces[0].screens[0].panes[0].tabs;
         assert_eq!(tabs[0].agent_state, Some(AgentState::Blocked));
+        assert_eq!(tabs[0].agent_message.as_deref(), Some("needs input"));
         assert_eq!(tabs[1].agent_state, None);
+        assert_eq!(tabs[1].agent_message, None);
     }
 }

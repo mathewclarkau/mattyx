@@ -62,6 +62,8 @@ These defaults come from `Keys::default`.
 | `Alt--` | Shrink the focused split |
 | `Ctrl-b PageUp` | Scroll the active PTY viewport up 10 rows |
 | `Ctrl-b PageDown` | Scroll the active PTY viewport down 10 rows |
+| `Ctrl-b !` or `Alt-!` | Jump to the next blocked, unread-notified, or done agent |
+| `Ctrl-b N` | Open the Attention & Notification Inbox overlay |
 | `Ctrl-b d` | Detach the TUI; the session daemon keeps running |
 
 The screen bindings intentionally use tmux verbs: `c` creates a screen, `n` and `p` switch screens, `&` closes a screen, and `,` renames a screen. Tabs use `t`, `Tab`, `BackTab`, fixed number selectors, and tab-bar mouse actions.
@@ -81,7 +83,7 @@ Apple Terminal.app does not send `Cmd` or `Ctrl-Shift` to the program. `Cmd-C` a
 
 ## Modeless Alt Layer
 
-Any configured Alt chord is active without the prefix. Default modeless commands are `Alt-t`, `Alt-n`, `Alt-[`, `Alt-]`, `Alt-h/j/k/l`, Alt arrows, `Alt-=`, and `Alt--`. `Alt-n` is the default zellij-style smart split binding.
+Any configured Alt chord is active without the prefix. Default modeless commands are `Alt-t`, `Alt-n`, `Alt-[`, `Alt-]`, `Alt-h/j/k/l`, Alt arrows, `Alt-=`, `Alt--`, and `Alt-!`. `Alt-n` is the default zellij-style smart split binding.
 
 Set `keys.alt_shortcuts` to `false` to remove the default Alt bindings. This kill switch only removes defaults; Alt chords explicitly configured in `mux.json` still work.
 
@@ -142,6 +144,8 @@ resize-grow
 resize-shrink
 scroll-up
 scroll-down
+jump-attention
+inbox
 detach
 ```
 
@@ -172,3 +176,24 @@ full list. The active filter is shown on the finder title row (for example
 
 The finder subscribes to `agent-state-changed` events, so the filtered list
 updates in real time as agents report new states while the overlay is open.
+
+## Attention Jump and Notification Inbox
+
+Press `Ctrl-b !` (or modeless `Alt-!`) to cycle directly across all workspaces,
+screens, panes, and tabs that need attention, prioritized by `blocked` → unread
+notifications → `done`. Jumping switches focus to the target surface, flashes
+its workspace rail and pane border, and displays a toast (hinting `Ctrl-b a`
+when the agent is blocked).
+
+Press `Ctrl-b N` (or click the compact status-bar fleet badge such as `2W 1B`)
+to open the Attention & Notification Inbox overlay, listing blocked agents
+followed by unread durable notifications (newest first).
+
+| Key | Action |
+| --- | --- |
+| `Up` / `Down` or `k` / `j` | Move selection |
+| `PageUp` / `PageDown` | Page through entries |
+| `Enter` | Jump to the surface and acknowledge its notifications |
+| `c` | Clear/acknowledge the selected notification |
+| `C` | Clear/acknowledge all unread notifications |
+| `Esc` / `q` | Close the inbox |

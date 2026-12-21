@@ -6,25 +6,98 @@
 //! pane's border is highlighted — this is also where flashing
 //! notifications will hook in later.
 
+use std::collections::HashSet;
+use std::time::Instant;
+
 use mux_vt::{Cell as VtCell, ColorSpec, RenderState, Rgb};
-use mux_core::{BrowserStatus, Rect, SurfaceKind};
+use mux_core::{AgentState, BrowserStatus, PaneId, Rect, SurfaceId, SurfaceKind};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::Frame;
 
-use super::{thumb_geometry, truncate};
-use crate::app::{App, Hit, PaneArea, PaneEdge, Selection};
+use super::{agent_glyph_color, agent_state_glyph, thumb_geometry, truncate};
+use crate::app::{flash_active, App, Hit, PaneArea, PaneEdge, Selection};
 use crate::config::{tab_label, Theme};
+use crate::session::tree::{PaneView, TabView};
 
-/// Border style for a pane box: active gets the accent color, idle
-/// stays dim. Notification flashing will slot in here as another state
-/// later. (No hover state: mousing across terminals should not light up
-/// their borders.)
-fn border_style(theme: &Theme, focused: bool) -> Style {
-    if focused {
-        Style::default().fg(theme.border_active)
-    } else {
-        Style::default().fg(theme.border_inactive)
+/// Attention accent state for a pane's border box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PaneAttention {
+    None,
+    Unread,
+    Blocked,
+    Flashing,
+}
+
+/// Border style for a pane box: flashing pulses white, blocked gets red,
+/// unread attention gets amber, active gets the accent color, idle stays dim.
+fn border_style(theme: &Theme, focused: bool, attention: PaneAttention) -> Style {
+    match attention {
+        PaneAttention::Flashing => Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+        PaneAttention::Blocked => {
+            let s = Style::default().fg(Color::Red);
+            if focused { s.add_modifier(Modifier::BOLD) } else { s }
+        }
+        PaneAttention::Unread => {
+            let s = Style::default().fg(Color::Yellow);
+            if focused { s.add_modifier(Modifier::BOLD) } else { s }
+        }
+        PaneAttention::None => {
+            if focused {
+                Style::default().fg(theme.border_active)
+            } else {
+                Style::default().fg(theme.border_inactive)
+            }
+        }
     }
+}
+
+fn pane_attention_for(
+    pane: Option<&PaneView>,
+    unread_surfaces: &HashSet<SurfaceId>,
+    flashing: bool,
+) -> PaneAttention {
+    if flashing {
+        return PaneAttention::Flashing;
+    }
+    let Some(pane) = pane else { return PaneAttention::None };
+    if pane.tabs.iter().any(|tab| tab.agent_state == Some(AgentState::Blocked)) {
+        return PaneAttention::Blocked;
+    }
+    if pane.tabs.iter().any(|tab| unread_surfaces.contains(&tab.surface)) {
+        return PaneAttention::Unread;
+    }
+    PaneAttention::None
+}
+
+/// Agent-state (or unread-notification) indicator dot for a single tab chip.
+fn tab_dot(tab: &TabView, unread: bool) -> Option<(&'static str, Color, bool)> {
+    if let Some(state) = tab.agent_state {
+        Some((
+            agent_state_glyph(tab.agent_source),
+            agent_glyph_color(state),
+            state == AgentState::Blocked,
+        ))
+    } else if unread {
+        Some(("•", Color::Yellow, false))
+    } else {
+        None
+    }
+}
+
+/// Format a tab chip string, optionally prepending an agent/notification dot
+/// inside the chip padding (leaving col 0 free for the active tab rail `▎`).
+/// Returns the rendered chip text and the char index of the dot, if any.
+fn format_tab_chip(label: &str, min_w: usize, dot: Option<&str>) -> (String, Option<usize>) {
+    let inner = match dot {
+        Some(glyph) => format!(" {glyph} {} ", truncate(label, 14)),
+        None => format!(" {} ", truncate(label, 16)),
+    };
+    let short = min_w.saturating_sub(inner.chars().count());
+    let left_pad = short / 2;
+    let right_pad = short - left_pad;
+    let text = format!("{}{}{}", " ".repeat(left_pad), inner, " ".repeat(right_pad));
+    let dot_offset = dot.map(|_| left_pad + 1);
+    (text, dot_offset)
 }
 
 fn active_tab_background(
@@ -44,12 +117,15 @@ fn active_tab_background(
 pub fn draw_all(app: &mut App, frame: &mut Frame) -> Option<(u16, u16)> {
     let active_pane = app.tree.active_screen().map(|screen| screen.active_pane);
     let areas = app.pane_areas.clone();
+    let unread_surfaces = crate::inbox::unread_surface_set(&app.unread_notifications);
+    let now = Instant::now();
     let mut cursor = None;
     for area in &areas {
         let focused = Some(area.pane) == active_pane;
-        draw_box(app, frame, area, focused);
+        let attention = pane_attention(app, area.pane, &unread_surfaces, now);
+        draw_box(app, frame, area, focused, attention);
         if area.bar.is_some() {
-            draw_tab_bar(app, frame, area, focused);
+            draw_tab_bar(app, frame, area, focused, attention, &unread_surfaces);
         }
         if let Some(c) = draw_content(app, frame, area, focused) {
             cursor = Some(c);
@@ -60,9 +136,29 @@ pub fn draw_all(app: &mut App, frame: &mut Frame) -> Option<(u16, u16)> {
     cursor
 }
 
+fn pane_attention(
+    app: &App,
+    pane_id: PaneId,
+    unread_surfaces: &HashSet<SurfaceId>,
+    now: Instant,
+) -> PaneAttention {
+    let flashing = app
+        .flashing_panes
+        .get(&pane_id)
+        .is_some_and(|start| flash_active(now.duration_since(*start)));
+    let pane = app.tree.active_screen().and_then(|s| s.pane(pane_id));
+    pane_attention_for(pane, unread_surfaces, flashing)
+}
+
 /// The pane's border box. The top row is left to the tab bar; here we
 /// draw the left/right/bottom edges and the corners.
-fn draw_box(app: &mut App, frame: &mut Frame, area: &PaneArea, focused: bool) {
+fn draw_box(
+    app: &mut App,
+    frame: &mut Frame,
+    area: &PaneArea,
+    focused: bool,
+    attention: PaneAttention,
+) {
     let rect = area.rect;
     if area.bar.is_none() || rect.width < 2 || rect.height < 2 {
         return;
@@ -70,7 +166,7 @@ fn draw_box(app: &mut App, frame: &mut Frame, area: &PaneArea, focused: bool) {
     let screen = frame.area();
     let theme = app.config.theme;
     let buf = frame.buffer_mut();
-    let style = border_style(&theme, focused);
+    let style = border_style(&theme, focused, attention);
     let (x0, y0) = (rect.x, rect.y);
     let (x1, y1) = (rect.x + rect.width - 1, rect.y + rect.height - 1);
     if x1 >= screen.width || y1 >= screen.height {
@@ -92,16 +188,27 @@ fn draw_box(app: &mut App, frame: &mut Frame, area: &PaneArea, focused: bool) {
 /// The top border row: `┌` + tabs + `+` + `─...─` + `┐`, with `‹`/`›`
 /// overflow arrows when the tabs don't fit. Always visible so a new tab
 /// is always one click away.
-fn draw_tab_bar(app: &mut App, frame: &mut Frame, area: &PaneArea, focused: bool) {
+fn draw_tab_bar(
+    app: &mut App,
+    frame: &mut Frame,
+    area: &PaneArea,
+    focused: bool,
+    attention: PaneAttention,
+    unread_surfaces: &HashSet<SurfaceId>,
+) {
     let Some(bar) = area.bar else { return };
     let Some(screen_view) = app.tree.active_screen() else { return };
     let Some(pane) = screen_view.pane(area.pane) else { return };
     let tab_cfg = app.config.tabs.clone();
-    let tabs: Vec<String> = pane
+    let tabs: Vec<(String, Option<(&'static str, Color, bool)>)> = pane
         .tabs
         .iter()
         .enumerate()
-        .map(|(i, t)| tab_label(&tab_cfg, i, &t.title, t.name.as_deref()))
+        .map(|(i, t)| {
+            let label = tab_label(&tab_cfg, i, &t.title, t.name.as_deref());
+            let dot = tab_dot(t, unread_surfaces.contains(&t.surface));
+            (label, dot)
+        })
         .collect();
     let active_tab = pane.active_tab;
     let pane_id = area.pane;
@@ -117,7 +224,7 @@ fn draw_tab_bar(app: &mut App, frame: &mut Frame, area: &PaneArea, focused: bool
     }
     let theme = app.config.theme;
     let workspace_color = app.tree.active_workspace().and_then(|workspace| workspace.color);
-    let style = border_style(&theme, focused);
+    let style = border_style(&theme, focused, attention);
     let (base, active_style) = if tab_cfg.solid_background {
         // Solid tab chips on the border line.
         (
@@ -162,19 +269,14 @@ fn draw_tab_bar(app: &mut App, frame: &mut Frame, area: &PaneArea, focused: bool
         buf[(x, bar.y)].set_symbol("─").set_style(style);
     }
 
-    // Layout the tab labels: " 1 zsh " ... " + ", scrolled so the range
+    // Layout the tab labels: " ● 1 zsh " ... " + ", scrolled so the range
     // starting at tab_scroll fits; the active tab is always kept visible.
     let min_w = tab_cfg.min_width as usize;
-    let labels: Vec<String> = tabs
+    let chips: Vec<(String, Option<usize>)> = tabs
         .iter()
-        .map(|t| {
-            let label = format!(" {} ", truncate(t, 16));
-            // Pad to the configured minimum width, keeping the text centered-ish.
-            let short = min_w.saturating_sub(label.chars().count());
-            format!("{}{}{}", " ".repeat(short / 2), label, " ".repeat(short - short / 2))
-        })
+        .map(|(t, dot)| format_tab_chip(t, min_w, dot.map(|(glyph, _, _)| glyph)))
         .collect();
-    let widths: Vec<u16> = labels.iter().map(|l| l.chars().count() as u16).collect();
+    let widths: Vec<u16> = chips.iter().map(|(l, _)| l.chars().count() as u16).collect();
     let inner_w = bar.width.saturating_sub(2); // between the corners
     let plus_w: u16 = 3; // " + "
     let arrow_w: u16 = 1;
@@ -208,7 +310,7 @@ fn draw_tab_bar(app: &mut App, frame: &mut Frame, area: &PaneArea, focused: bool
         x += arrow_w;
     }
     let mut overflow = false;
-    for (i, label) in labels.iter().enumerate().skip(scroll) {
+    for (i, (label, dot_offset)) in chips.iter().enumerate().skip(scroll) {
         let w = widths[i];
         // Reserve room for the + button and a possible right arrow.
         if x + w + plus_w + arrow_w > max_x {
@@ -221,6 +323,16 @@ fn draw_tab_bar(app: &mut App, frame: &mut Frame, area: &PaneArea, focused: bool
             style = style.add_modifier(Modifier::DIM);
         }
         buf.set_stringn(x, bar.y, label, w as usize, style);
+        if let (Some(offset), Some((_, color, bold))) = (dot_offset, tabs[i].1) {
+            let dot_x = x + *offset as u16;
+            if dot_x < max_x {
+                let mut dot_style = style.fg(color);
+                if bold {
+                    dot_style = dot_style.add_modifier(Modifier::BOLD);
+                }
+                buf[(dot_x, bar.y)].set_style(dot_style);
+            }
+        }
         if tab_cfg.solid_background && is_active {
             buf[(x, bar.y)].set_symbol("▎").set_style(style.fg(theme.tab_rail));
         }
@@ -654,5 +766,97 @@ mod tests {
         let rgb = Rgb { r: 1, g: 2, b: 3 };
         assert_eq!(resolve_palette_color(1, true, rgb), Color::Rgb(1, 2, 3));
         assert_eq!(resolve_palette_color(196, true, rgb), Color::Rgb(1, 2, 3));
+    }
+
+    #[test]
+    fn border_style_distinguishes_flashing_blocked_unread_and_focus() {
+        let theme = Theme::default();
+        assert_eq!(
+            border_style(&theme, false, PaneAttention::Flashing).fg,
+            Some(Color::White)
+        );
+        assert_eq!(
+            border_style(&theme, false, PaneAttention::Blocked).fg,
+            Some(Color::Red)
+        );
+        assert!(border_style(&theme, true, PaneAttention::Blocked)
+            .add_modifier
+            .contains(Modifier::BOLD));
+        assert_eq!(
+            border_style(&theme, false, PaneAttention::Unread).fg,
+            Some(Color::Yellow)
+        );
+        assert_eq!(
+            border_style(&theme, true, PaneAttention::None).fg,
+            Some(theme.border_active)
+        );
+        assert_eq!(
+            border_style(&theme, false, PaneAttention::None).fg,
+            Some(theme.border_inactive)
+        );
+    }
+
+    #[test]
+    fn pane_attention_prioritizes_flashing_then_blocked_then_unread_across_all_tabs() {
+        let make_tab = |surface, agent_state| TabView {
+            surface,
+            short_id: surface.to_string(),
+            name: None,
+            title: "sh".into(),
+            cwd: None,
+            agent_state,
+            agent_source: None,
+            agent_session: None,
+            agent_name: None,
+            agent_message: None,
+            kind: SurfaceKind::Pty,
+            browser_source: None,
+            browser_frames_stalled: false,
+        };
+        let pane = PaneView {
+            id: 1,
+            short_id: "1".into(),
+            name: None,
+            active_tab: 0,
+            worktrees: vec![],
+            tabs: vec![
+                make_tab(10, Some(AgentState::Idle)),
+                make_tab(11, Some(AgentState::Blocked)),
+            ],
+        };
+        let mut unread = HashSet::new();
+        unread.insert(10);
+
+        assert_eq!(pane_attention_for(Some(&pane), &unread, true), PaneAttention::Flashing);
+        assert_eq!(pane_attention_for(Some(&pane), &unread, false), PaneAttention::Blocked);
+
+        let pane_unread_only = PaneView {
+            tabs: vec![make_tab(10, Some(AgentState::Working))],
+            ..pane
+        };
+        assert_eq!(
+            pane_attention_for(Some(&pane_unread_only), &unread, false),
+            PaneAttention::Unread
+        );
+        assert_eq!(
+            pane_attention_for(Some(&pane_unread_only), &HashSet::new(), false),
+            PaneAttention::None
+        );
+    }
+
+    #[test]
+    fn format_tab_chip_keeps_dot_clear_of_active_rail_column() {
+        let (chip, offset) = format_tab_chip("1 claude", 7, Some("●"));
+        assert_eq!(chip, " ● 1 claude ");
+        assert_eq!(offset, Some(1), "column 0 stays free for active tab rail");
+
+        let (padded, offset_padded) = format_tab_chip("1", 11, Some("○"));
+        let idx = offset_padded.unwrap();
+        assert!(idx >= 1);
+        assert_eq!(padded.chars().nth(idx), Some('○'));
+
+        let (plain, no_offset) = format_tab_chip("1", 7, None);
+        assert_eq!(plain, "   1   ");
+        assert_eq!(no_offset, None);
     }
 }
