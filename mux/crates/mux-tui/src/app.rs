@@ -2214,6 +2214,11 @@ impl App {
     }
 
     fn activate_menu(&mut self, action: MenuAction) -> anyhow::Result<()> {
+        // `CopySelection` is the one entry that consumes the selection; every
+        // other entry would leave the highlight stale on screen.
+        if !matches!(action, MenuAction::CopySelection) {
+            self.selection = None;
+        }
         match action {
             MenuAction::RenameWorkspace(id) => {
                 let buffer = self
