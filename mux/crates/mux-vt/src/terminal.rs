@@ -141,6 +141,11 @@ impl Scrollbar {
 pub type PtyWriteFn = Box<dyn FnMut(&[u8]) + Send>;
 /// Parameterless notification callback (title changed, bell).
 pub type NotifyFn = Box<dyn FnMut() + Send>;
+/// Callback invoked when a child emits an OSC 52 clipboard write (`ClipboardStore`).
+pub type ClipboardStoreFn = Box<dyn FnMut(&str) + Send>;
+
+/// Maximum OSC 52 payload forwarded per event (1 MiB) to bound event-bus memory.
+const MAX_OSC52_BYTES: usize = 1024 * 1024;
 
 /// Host callbacks invoked synchronously during [`Terminal::vt_write`].
 ///
@@ -156,6 +161,8 @@ pub struct Callbacks {
     pub on_title_changed: Option<NotifyFn>,
     /// BEL received.
     pub on_bell: Option<NotifyFn>,
+    /// Child PTY wrote text to the clipboard via OSC 52 (`\x1b]52;c;<b64>...`).
+    pub on_clipboard_store: Option<ClipboardStoreFn>,
 }
 
 #[derive(Clone, Copy)]
@@ -1005,7 +1012,7 @@ fn hex_val(b: u8) -> Option<u8> {
 /// | `DA3` (`CSI = c` / `CSI = 0 c`) | No reply | Dropped by `Term::identify_terminal` |
 /// | `XTVERSION` (`CSI > q` / `CSI > 0 q`) | No reply | Ignored by `vte::ansi::Processor`; panes use `TERM=xterm-256color` |
 /// | Kitty APC graphics (`\x1b_G...\x1b\\`) | No reply | Consumed by `vte::Parser`; `mux-vt` has no in-pane image store |
-/// | `OSC 52` store (`\x1b]52;c;<b64>\x07`) & query (`\x1b]52;c;?\x07`) | No reply / denied load | `alacritty_terminal` defaults to `Osc52::OnlyCopy`; headless `Terminal` ignores `ClipboardStore` |
+/// | `OSC 52` store (`\x1b]52;c;<b64>\x07`) & query (`\x1b]52;c;?\x07`) | Store forwarded via `on_clipboard_store`; no PTY reply / denied load | `alacritty_terminal` defaults to `Osc52::OnlyCopy`; store forwards write-only text while `?` query stays denied |
 pub struct Terminal {
     pub(crate) handler: HandlerWrapper,
     processor: Processor<StdSyncHandler>,
@@ -1115,6 +1122,13 @@ impl Terminal {
                     let reply = formatter(ws);
                     if let Some(cb) = self.callbacks.on_pty_write.as_mut() {
                         cb(reply.as_bytes());
+                    }
+                }
+                Event::ClipboardStore(_, text) => {
+                    if !text.is_empty() && text.len() <= MAX_OSC52_BYTES {
+                        if let Some(cb) = self.callbacks.on_clipboard_store.as_mut() {
+                            cb(&text);
+                        }
                     }
                 }
                 _ => {}

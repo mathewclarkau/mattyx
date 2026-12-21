@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use base64::Engine;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 /// Copy or paste requested by a host-terminal chord (issue #109).
@@ -248,6 +249,55 @@ fn env_is_set(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|v| !v.is_empty())
 }
 
+/// Returns `true` when running inside an SSH session (`SSH_CONNECTION`,
+/// `SSH_TTY`, or `SSH_CLIENT` is non-empty).
+pub fn is_ssh_session() -> bool {
+    env_is_set("SSH_CONNECTION") || env_is_set("SSH_TTY") || env_is_set("SSH_CLIENT")
+}
+
+/// Format an OSC 52 clipboard-write sequence for the current outer terminal.
+///
+/// Uses ECMA-48 ST (`\x1b\\`) rather than BEL (`\x07`) to avoid triggering a
+/// terminal bell on hosts that reject/abort OSC 52, and wraps in DCS
+/// passthrough when nested under `tmux` or `screen`.
+pub fn format_osc52(text: &str) -> String {
+    let in_tmux = env_is_set("TMUX");
+    let in_screen =
+        !in_tmux && std::env::var("TERM").is_ok_and(|term| term.starts_with("screen"));
+    format_osc52_for_env(text, in_tmux, in_screen)
+}
+
+fn format_osc52_for_env(text: &str, in_tmux: bool, in_screen: bool) -> String {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+    if in_tmux {
+        // Unconditional on purpose for now: tmux forwards this DCS to the
+        // outer terminal only with `allow-passthrough on` (off by default in
+        // tmux >= 3.3). With it off, tmux drops the sequence — and because the
+        // OSC 52 now sits inside a DCS, tmux's own `set-clipboard`
+        // interception no longer sees it either, so a local tmux user can lose
+        // OSC 52 copy where a bare OSC 52 used to work. Probing
+        // `allow-passthrough` (or falling back to the bare sequence) is a
+        // deliberate policy change deferred to a follow-up.
+        format!("\x1bPtmux;\x1b\x1b]52;c;{encoded}\x1b\x1b\\\x1b\\")
+    } else if in_screen {
+        // Screen has no tmux-style ESC-doubling convention, so the inner OSC
+        // must stand on its own inside the DCS and must not carry an ST:
+        // `ESC \` is also the DCS terminator, so an ST-terminated OSC here
+        // closes the DCS early and orphans the closing ST
+        // (`ESC P ESC ]52;c;<b64> ESC \ ESC \` parses as a DCS followed by a
+        // stray ST). BEL ends the OSC without touching the DCS, leaving
+        // exactly one ST to pair with the opening `ESC P`:
+        //   1b 50                  ESC P     open DCS
+        //   1b 5d 35 32 3b 63 3b   ESC ]52;c;   OSC 52, selection `c`
+        //   <b64>                            base64 payload
+        //   07                     BEL       close OSC (DCS still open)
+        //   1b 5c                  ESC \     close DCS
+        format!("\x1bP\x1b]52;c;{encoded}\x07\x1b\\")
+    } else {
+        format!("\x1b]52;c;{encoded}\x1b\\")
+    }
+}
+
 /// Try Wayland args first when a Wayland display is present, otherwise
 /// prefer X11, then fall back. Both branches use `output()` so child
 /// stderr is captured rather than painted onto the TUI.
@@ -392,5 +442,37 @@ mod tests {
         assert_eq!(clipboard_chord(&ev), None);
         let ctrl_shift_alt = KeyModifiers::CONTROL | KeyModifiers::SHIFT | KeyModifiers::ALT;
         assert_eq!(clipboard_chord(&key(KeyCode::Char('c'), ctrl_shift_alt)), None);
+    }
+
+    #[test]
+    fn format_osc52_uses_st_and_passthrough_wrappers() {
+        assert_eq!(format_osc52_for_env("hello", false, false), "\x1b]52;c;aGVsbG8=\x1b\\");
+        assert_eq!(
+            format_osc52_for_env("hello", true, false),
+            "\x1bPtmux;\x1b\x1b]52;c;aGVsbG8=\x1b\x1b\\\x1b\\"
+        );
+        assert_eq!(
+            format_osc52_for_env("hello", false, true),
+            "\x1bP\x1b]52;c;aGVsbG8=\x07\x1b\\"
+        );
+        // `format_osc52` never passes both (in_screen implies !in_tmux); this
+        // pins the pure function's own precedence: tmux wins.
+        assert_eq!(
+            format_osc52_for_env("hello", true, true),
+            "\x1bPtmux;\x1b\x1b]52;c;aGVsbG8=\x1b\x1b\\\x1b\\"
+        );
+    }
+
+    #[test]
+    fn screen_dcs_osc52_is_bel_terminated_with_a_single_closing_st() {
+        // Byte table on the screen branch of `format_osc52_for_env`: the OSC
+        // ends with BEL so the only ST in the sequence is the one closing the DCS.
+        let out = format_osc52_for_env("hello", false, true);
+        assert_eq!(out, "\x1bP\x1b]52;c;aGVsbG8=\x07\x1b\\");
+        assert!(out.starts_with("\x1bP\x1b]52;c;"), "DCS opens directly onto the OSC");
+        assert!(out.ends_with("\x07\x1b\\"), "BEL closes the OSC, ST closes the DCS");
+        assert_eq!(out.matches("\x1b\\").count(), 1, "exactly one ST; a second would be orphaned");
+        assert_eq!(out.matches("\x07").count(), 1, "exactly one BEL terminates the inner OSC");
+        assert_eq!(out.matches("\x1b]").count(), 1, "a single OSC introducer");
     }
 }

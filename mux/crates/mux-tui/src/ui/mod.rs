@@ -55,6 +55,8 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
     }
 }
 
+const MOUSE_OFF_INDICATOR: &str = " MOUSE OFF (C-b m) ";
+
 /// Status bar: the active workspace's screens, one clickable segment per
 /// screen plus a trailing `+` for a new one. It spans only the pane
 /// region (it does not extend under the sidebar).
@@ -103,12 +105,24 @@ fn draw_status_bar(app: &mut App, frame: &mut Frame) {
     }
     app.hits.extend(hits);
 
-    // Session label / status message, right-aligned (the prefix/answer indicator
-    // replaces it).
+    // Session label / status message, right-aligned. The prefix/answer badge
+    // replaces it. `MOUSE OFF` is a persistent mode badge, not a transient
+    // one: it only replaces the session label — a status message keeps
+    // rendering, to the left of the badge.
+    let mouse_off_w = if app.mouse_capture || app.prefix_armed || app.answer_armed {
+        0
+    } else {
+        MOUSE_OFF_INDICATOR.chars().count() as u16
+    };
     let label = app
         .status_message
         .as_ref()
-        .map(|msg| format!(" {} ", truncate(msg, area.width.saturating_sub(x) as usize)))
+        .map(|msg| {
+            format!(
+                " {} ",
+                truncate(msg, area.width.saturating_sub(x).saturating_sub(mouse_off_w) as usize)
+            )
+        })
         .unwrap_or_else(|| {
             let ws_name = &ws.name;
             let surface_part = if let Some(sid) = app.active_surface() {
@@ -119,7 +133,8 @@ fn draw_status_bar(app: &mut App, frame: &mut Frame) {
             format!("[{} · ws:{ws_name}{surface_part}] ", app.session_label)
         });
     let label_w = label.chars().count() as u16;
-    if !app.prefix_armed && !app.answer_armed && x + label_w < area.width {
+    let show_label = app.mouse_capture || app.status_message.is_some();
+    if !app.prefix_armed && !app.answer_armed && show_label && x + label_w + mouse_off_w < area.width {
         let style = if let Some(msg) = app.status_message.as_deref() {
             if msg.contains("keys reached the pane") {
                 base.fg(Color::Indexed(244))
@@ -130,7 +145,7 @@ fn draw_status_bar(app: &mut App, frame: &mut Frame) {
             base.fg(Color::Indexed(244))
         };
         frame.buffer_mut().set_stringn(
-            area.width - label_w,
+            area.width - label_w - mouse_off_w,
             status_y,
             &label,
             label_w as usize,
@@ -157,6 +172,16 @@ fn draw_status_bar(app: &mut App, frame: &mut Frame) {
             indicator,
             indicator.len(),
             Style::default().bg(Color::Cyan).fg(Color::Black),
+        );
+    } else if !app.mouse_capture {
+        let indicator = MOUSE_OFF_INDICATOR;
+        let x = area.width.saturating_sub(indicator.len() as u16);
+        frame.buffer_mut().set_stringn(
+            x,
+            status_y,
+            indicator,
+            indicator.len(),
+            Style::default().bg(Color::Magenta).fg(Color::White),
         );
     }
 }

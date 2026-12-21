@@ -536,6 +536,8 @@ pub enum Action {
     ShowHelp,
     ToggleZoom,
     Answer,
+    Paste,
+    ToggleMouse,
 }
 
 impl Action {
@@ -578,6 +580,8 @@ impl Action {
             Action::ShowHelp => "show-help",
             Action::ToggleZoom => "toggle-zoom",
             Action::Answer => "answer",
+            Action::Paste => "paste",
+            Action::ToggleMouse => "toggle-mouse",
         }
     }
 
@@ -621,6 +625,8 @@ impl Action {
             Action::ShowHelp => "Show help",
             Action::ToggleZoom => "Toggle zoom",
             Action::Answer => "Answer prompt",
+            Action::Paste => "Paste clipboard",
+            Action::ToggleMouse => "Toggle mouse capture",
         }
     }
 
@@ -664,6 +670,10 @@ impl Action {
             Action::ShowHelp => "Show this key binding help",
             Action::ToggleZoom => "Zoom or unzoom the focused pane",
             Action::Answer => "Inject answer bytes into the focused pane (Down, Up, Enter, 1-9, Ctrl-c)",
+            Action::Paste => "Paste from system or internal clipboard into the focused pane",
+            Action::ToggleMouse => {
+                "Toggle mouse capture (off lets the host terminal select & copy natively)"
+            }
         }
     }
 
@@ -689,7 +699,8 @@ impl Action {
             | Action::ResizeGrow
             | Action::ResizeShrink
             | Action::ToggleZoom
-            | Action::Answer => HelpCategory::Pane,
+            | Action::Answer
+            | Action::Paste => HelpCategory::Pane,
             Action::NewTab
             | Action::NewBrowserTab
             | Action::NextTab
@@ -705,7 +716,8 @@ impl Action {
             | Action::Detach
             | Action::OpenFuzzyFinder
             | Action::OpenSessionManager
-            | Action::ShowHelp => HelpCategory::Misc,
+            | Action::ShowHelp
+            | Action::ToggleMouse => HelpCategory::Misc,
         }
     }
 }
@@ -802,6 +814,8 @@ impl Default for Keys {
                 bind(KeyCode::Char('?'), Action::ShowHelp),
                 bind(KeyCode::Char('z'), Action::ToggleZoom),
                 bind(KeyCode::Char('a'), Action::Answer),
+                bind(KeyCode::Char(']'), Action::Paste),
+                bind(KeyCode::Char('m'), Action::ToggleMouse),
             ],
         }
     }
@@ -996,6 +1010,8 @@ fn all_actions() -> &'static [Action] {
         Action::ShowHelp,
         Action::ToggleZoom,
         Action::Answer,
+        Action::Paste,
+        Action::ToggleMouse,
     ]
 }
 
@@ -2507,6 +2523,33 @@ sidebar_rail = 77
             Some(Action::Answer)
         );
         assert!(all_actions().contains(&Action::Answer));
+    }
+
+    #[test]
+    fn default_paste_and_toggle_mouse_bindings_roundtrip() {
+        let keys = Keys::default();
+        assert_eq!(
+            keys.action_for(&KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE)),
+            Some(Action::Paste)
+        );
+        assert_eq!(
+            keys.action_for(&KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE)),
+            Some(Action::ToggleMouse)
+        );
+        assert!(all_actions().contains(&Action::Paste));
+        assert!(all_actions().contains(&Action::ToggleMouse));
+
+        let raw = keys.to_raw_map();
+        let mut roundtripped = Keys::default();
+        roundtripped.apply(&raw);
+        assert_eq!(
+            roundtripped.action_for(&KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE)),
+            Some(Action::Paste)
+        );
+        assert_eq!(
+            roundtripped.action_for(&KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE)),
+            Some(Action::ToggleMouse)
+        );
     }
 
     #[test]

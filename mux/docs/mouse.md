@@ -30,15 +30,15 @@ Drag the sidebar border to resize the sidebar for the current TUI session. The c
 
 ## Context Menus
 
-Right-click a pane for rename tab, new tab, new browser tab, split right, split down, close tab, and close pane. Right-click a workspace row for rename or close. Right-click a screen in the status bar for rename or close.
+Right-click a pane for `Copy` (when a selection is active), `Paste`, rename tab, new tab, new browser tab, split right, split down, close tab, and close pane. Right-click a workspace row for rename or close. Right-click a screen in the status bar for rename or close.
 
 Menus draw bordered overlays. Up and Down move the selected row, Enter activates it, and Esc closes the menu. A right press, drag to a row, and release activates that row. A plain right-click opens the menu and leaves it open.
 
 ## Selection and Clipboard
 
-Drag inside a PTY pane to select text. Releasing copies non-empty selected text to the host clipboard with OSC 52 and falls back to system clipboard tools (`pbcopy` on macOS, `wl-copy`/`xclip` on Linux) when the terminal lacks OSC 52 support (such as Apple's default `Terminal.app`). `Ctrl-Shift-C` and `Cmd-C` copy that selection when the host terminal delivers them. `Ctrl-Shift-V` and `Cmd-V` paste the system clipboard.
+Drag inside a PTY pane to select text. Releasing copies non-empty selected text into `mtyx`'s internal paste buffer, emits an ST-terminated OSC 52 sequence (with `tmux`/`screen` DCS passthrough when nested), and falls back to system clipboard tools (`pbcopy` on macOS, `wl-copy`/`xclip` on Linux) when the terminal lacks OSC 52 support (such as Apple's default `Terminal.app`). When no local clipboard tool succeeds over SSH, the copy toast reports `(OSC 52; C-b ] to paste, C-b m for host select)`. `Ctrl-Shift-C` and `Cmd-C` copy that selection when the host terminal delivers them. `Ctrl-Shift-V`, `Cmd-V`, middle-click, `Ctrl-b ]`, and right-click → `Paste` paste the system clipboard (or the internal paste buffer on headless SSH).
 
-Apple Terminal.app keeps `Cmd-C`, `Cmd-V`, and `Ctrl-Shift-C` / `Ctrl-Shift-V` for itself (`Ctrl-Shift` beeps and never reaches mtyx). After a drag-select, `Cmd-V` pastes what mtyx wrote with `pbcopy`. Holding Option while dragging bypasses mtyx's mouse capture and makes a native Terminal.app selection, which `Cmd-C` can copy. The selection stores absolute scrollback rows, so it remains stable while the viewport scrolls.
+Apple Terminal.app ignores OSC 52 and keeps `Cmd-C`, `Cmd-V`, and `Ctrl-Shift-C` / `Ctrl-Shift-V` for itself (`Ctrl-Shift` beeps and never reaches `mtyx`). Locally on macOS, a drag-select writes via `pbcopy` and `Cmd-V` pastes it. Over SSH from Apple Terminal.app, hold `Option` while dragging or press `Ctrl-b m` to toggle mouse capture off (`MOUSE OFF (C-b m)` in the status bar) so you can make a native Terminal.app selection and copy with `Cmd-C`, or run `mtyx` locally on macOS (e.g. `mtyx --machine <host>` or SSH inside a local `mtyx` pane) so child OSC 52 writes are forwarded to `pbcopy`. Inside the remote session, use `Ctrl-b ]`, middle-click, or right-click → `Paste` to paste `mtyx`'s internal buffer without needing X11/Wayland. The selection stores absolute scrollback rows, so it remains stable while the viewport scrolls.
 
 Holding a selection drag at the top or bottom content edge auto-scrolls and extends the selection. Typing clears the selection. If the selected surface exits, the selection is cleared.
 
