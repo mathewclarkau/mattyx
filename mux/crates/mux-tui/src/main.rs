@@ -27,6 +27,7 @@ mod grok_hook;
 mod help;
 mod hook_merge;
 mod host_colors;
+mod inbox;
 mod keys;
 mod machine;
 mod opencode_hook;

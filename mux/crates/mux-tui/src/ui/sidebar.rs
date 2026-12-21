@@ -13,21 +13,87 @@ use mux_core::{AgentState, AgentStateSource, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::Frame;
 
-use super::truncate;
+use super::{agent_glyph_color, agent_state_glyph, truncate};
 use crate::app::{flash_active, App, Hit};
+use crate::session::tree::WorkspaceView;
 
-/// Color for the sidebar's agent-state chip, per issue #75's Herdr-parity
-/// mapping: green=idle (free for work), amber=working, red=blocked (needs
-/// you), blue=done, gray=unknown. A surface with no report at all shows
-/// no chip; a reported `unknown` state shows the gray one.
-fn agent_glyph_color(state: AgentState) -> Color {
+/// Priority rank for workspace-wide agent state roll-up
+/// (`blocked > working > done > idle > unknown`).
+fn agent_state_priority(state: AgentState) -> u8 {
     match state {
-        AgentState::Idle => Color::Green,
-        AgentState::Working => Color::Yellow,
-        AgentState::Blocked => Color::Red,
-        AgentState::Done => Color::Blue,
-        AgentState::Unknown => Color::Indexed(242),
+        AgentState::Blocked => 5,
+        AgentState::Working => 4,
+        AgentState::Done => 3,
+        AgentState::Idle => 2,
+        AgentState::Unknown => 1,
     }
+}
+
+/// Rolled-up agent summary across every screen, pane, and tab in a workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WorkspaceAgentSummary {
+    pub state: AgentState,
+    /// True only when every surface contributing to the winning priority tier
+    /// is heuristic-grade (`○`); if any report-grade surface is at that tier,
+    /// renders filled (`●`).
+    pub heuristic_only: bool,
+    /// Number of surfaces in the workspace currently in `AgentState::Blocked`.
+    pub blocked_count: usize,
+}
+
+/// Compute the priority roll-up across ALL screens, panes, and tabs in `ws`.
+pub(crate) fn workspace_agent_summary(ws: &WorkspaceView) -> Option<WorkspaceAgentSummary> {
+    let mut best_state: Option<AgentState> = None;
+    let mut best_priority: u8 = 0;
+    let mut best_has_report_grade = false;
+    let mut blocked_count = 0usize;
+
+    for screen in &ws.screens {
+        for pane in &screen.panes {
+            for tab in &pane.tabs {
+                let Some(state) = tab.agent_state else { continue };
+                if state == AgentState::Blocked {
+                    blocked_count += 1;
+                }
+                let prio = agent_state_priority(state);
+                let is_report_grade = tab.agent_source != Some(AgentStateSource::Heuristic);
+                if prio > best_priority {
+                    best_state = Some(state);
+                    best_priority = prio;
+                    best_has_report_grade = is_report_grade;
+                } else if prio == best_priority {
+                    best_has_report_grade |= is_report_grade;
+                }
+            }
+        }
+    }
+
+    best_state.map(|state| WorkspaceAgentSummary {
+        state,
+        heuristic_only: !best_has_report_grade,
+        blocked_count,
+    })
+}
+
+/// Suffix rendered beside the workspace dot when one or more surfaces are
+/// blocked (`"!"` for 1, `" 2!"` for 2+, empty when none).
+fn blocked_badge(blocked_count: usize) -> String {
+    match blocked_count {
+        0 => String::new(),
+        1 => "!".to_string(),
+        n => format!(" {n}!"),
+    }
+}
+
+fn workspace_has_unread(
+    ws: &WorkspaceView,
+    unread_surfaces: &std::collections::HashSet<mux_core::SurfaceId>,
+) -> bool {
+    ws.screens
+        .iter()
+        .flat_map(|s| s.panes.iter())
+        .flat_map(|p| p.tabs.iter())
+        .any(|t| unread_surfaces.contains(&t.surface))
 }
 
 /// The sidebar rail glyph's color for a workspace, if it should be drawn
@@ -72,6 +138,7 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
     let buf = frame.buffer_mut();
 
     let now = Instant::now();
+    let unread_surfaces = crate::inbox::unread_surface_set(&app.unread_notifications);
     let base = Style::default();
     let dim = base.fg(Color::Indexed(242));
     let border = base.fg(Color::Indexed(237));
@@ -161,36 +228,55 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
         let badge = agent_badge(pane.and_then(|p| p.active_agent_name()));
         let badge_w = badge.chars().count();
         let screen_count = ws.screens.len();
+        let sub_style = if active { active_style.add_modifier(Modifier::DIM) } else { dim };
+        let summary = workspace_agent_summary(ws);
+        let has_unread = workspace_has_unread(ws, &unread_surfaces);
+        let mut sub_x: u16 = 2;
+        if let Some(summary) = summary {
+            // Issue #140 AC6: heuristic-grade state renders hollow (○) while
+            // report-grade state keeps the filled chip (●). Color follows the
+            // rolled-up priority state (`blocked > working > done > idle`).
+            let source = if summary.heuristic_only {
+                Some(AgentStateSource::Heuristic)
+            } else {
+                None
+            };
+            let glyph = agent_state_glyph(source);
+            let mut glyph_style =
+                sub_style.fg(agent_glyph_color(summary.state)).remove_modifier(Modifier::DIM);
+            if summary.state == AgentState::Blocked {
+                glyph_style = glyph_style.add_modifier(Modifier::BOLD);
+            }
+            buf[(1, y + 1)].set_symbol(glyph).set_style(glyph_style);
+
+            let badge = blocked_badge(summary.blocked_count);
+            if !badge.is_empty() && content_w > 3 {
+                set_line_from(buf, 2, y + 1, &badge, glyph_style);
+                sub_x = (2 + badge.chars().count() as u16 + 1).min(content_w as u16);
+            } else if content_w > 3 {
+                sub_x = 3;
+            }
+        } else if has_unread {
+            let unread_style = sub_style.fg(Color::Yellow).remove_modifier(Modifier::DIM);
+            buf[(1, y + 1)].set_symbol("•").set_style(unread_style);
+            if content_w > 3 {
+                sub_x = 3;
+            }
+        }
+
+        let extra_left = (sub_x as usize).saturating_sub(2);
         let subtitle = if screen_count > 1 {
             format!(
                 " {prefix}{}{badge} ({screen_count} screens)",
-                truncate(title, content_w.saturating_sub(13 + prefix_w + badge_w))
+                truncate(title, content_w.saturating_sub(13 + prefix_w + badge_w + extra_left))
             )
         } else {
             format!(
                 " {prefix}{}{badge}",
-                truncate(title, content_w.saturating_sub(3 + prefix_w + badge_w))
+                truncate(title, content_w.saturating_sub(3 + prefix_w + badge_w + extra_left))
             )
         };
-        let sub_style = if active { active_style.add_modifier(Modifier::DIM) } else { dim };
-        let agent_state = pane.and_then(|p| p.active_agent_state());
-        if let Some(state) = agent_state {
-            // Issue #140 AC6: heuristic-grade state renders hollow (○) —
-            // zero-config screen heuristics, any hook report would
-            // overwrite it — while report-grade state (detected/socket/
-            // hook) keeps the filled chip (●). Color still follows the
-            // state itself.
-            let glyph = if pane.and_then(|p| p.active_agent_source())
-                == Some(AgentStateSource::Heuristic)
-            {
-                "○"
-            } else {
-                "●"
-            };
-            let glyph_style = sub_style.fg(agent_glyph_color(state)).remove_modifier(Modifier::DIM);
-            buf[(1, y + 1)].set_symbol(glyph).set_style(glyph_style);
-        }
-        set_line_from(buf, 2, y + 1, subtitle.trim_start(), sub_style);
+        set_line_from(buf, sub_x, y + 1, subtitle.trim_start(), sub_style);
         hits.push((row_rect(y + 1), Hit::Workspace { index: i, id: ws.id }));
         y += 3; // two content lines + one blank separator line
     }
@@ -264,5 +350,148 @@ mod tests {
         assert_eq!(agent_glyph_color(AgentState::Blocked), Color::Red);
         assert_eq!(agent_glyph_color(AgentState::Done), Color::Blue);
         assert_eq!(agent_glyph_color(AgentState::Unknown), Color::Indexed(242));
+    }
+
+    fn tab(
+        surface: u64,
+        state: Option<AgentState>,
+        source: Option<AgentStateSource>,
+    ) -> crate::session::tree::TabView {
+        crate::session::tree::TabView {
+            surface,
+            short_id: surface.to_string(),
+            name: None,
+            title: "sh".into(),
+            cwd: None,
+            agent_state: state,
+            agent_source: source,
+            agent_session: None,
+            agent_name: None,
+            agent_message: None,
+            kind: mux_core::SurfaceKind::Pty,
+            browser_source: None,
+            browser_frames_stalled: false,
+        }
+    }
+
+    fn workspace_with_screens(screens: Vec<crate::session::tree::ScreenView>) -> WorkspaceView {
+        WorkspaceView {
+            id: 1,
+            short_id: "1".into(),
+            name: "work".into(),
+            color: None,
+            icon: None,
+            active_screen: 0,
+            screens,
+        }
+    }
+
+    #[test]
+    fn workspace_rollup_checks_all_screens_panes_and_tabs_by_priority() {
+        use crate::session::tree::{PaneView, ScreenView};
+        use mux_core::Node;
+
+        // Active screen/pane/tab is Idle, while a background tab on screen 1
+        // is Working and a non-active pane on screen 2 has two Blocked tabs.
+        let ws = workspace_with_screens(vec![
+            ScreenView {
+                id: 10,
+                name: None,
+                layout: Node::Leaf(100),
+                active_pane: 100,
+                zoomed: None,
+                panes: vec![PaneView {
+                    id: 100,
+                    short_id: "100".into(),
+                    name: None,
+                    active_tab: 0,
+                    worktrees: vec![],
+                    tabs: vec![
+                        tab(1, Some(AgentState::Idle), Some(AgentStateSource::Hook)),
+                        tab(2, Some(AgentState::Working), Some(AgentStateSource::Hook)),
+                    ],
+                }],
+            },
+            ScreenView {
+                id: 20,
+                name: None,
+                layout: Node::Leaf(200),
+                active_pane: 200,
+                zoomed: None,
+                panes: vec![PaneView {
+                    id: 200,
+                    short_id: "200".into(),
+                    name: None,
+                    active_tab: 0,
+                    worktrees: vec![],
+                    tabs: vec![
+                        tab(3, Some(AgentState::Done), Some(AgentStateSource::Hook)),
+                        tab(4, Some(AgentState::Blocked), Some(AgentStateSource::Heuristic)),
+                        tab(5, Some(AgentState::Blocked), Some(AgentStateSource::Hook)),
+                    ],
+                }],
+            },
+        ]);
+
+        let summary = workspace_agent_summary(&ws).unwrap();
+        assert_eq!(summary.state, AgentState::Blocked);
+        assert_eq!(summary.blocked_count, 2);
+        assert!(
+            !summary.heuristic_only,
+            "any report-grade blocked surface upgrades the dot from hollow to filled"
+        );
+        assert_eq!(blocked_badge(summary.blocked_count), " 2!");
+    }
+
+    #[test]
+    fn workspace_rollup_preserves_heuristic_only_distinction_and_priority_order() {
+        use crate::session::tree::{PaneView, ScreenView};
+        use mux_core::Node;
+
+        let make_ws = |tabs| {
+            workspace_with_screens(vec![ScreenView {
+                id: 10,
+                name: None,
+                layout: Node::Leaf(100),
+                active_pane: 100,
+                zoomed: None,
+                panes: vec![PaneView {
+                    id: 100,
+                    short_id: "100".into(),
+                    name: None,
+                    active_tab: 0,
+                    worktrees: vec![],
+                    tabs,
+                }],
+            }])
+        };
+
+        // Heuristic-only blocked still overrides report-grade working, keeping ○.
+        let ws = make_ws(vec![
+            tab(1, Some(AgentState::Working), Some(AgentStateSource::Hook)),
+            tab(2, Some(AgentState::Blocked), Some(AgentStateSource::Heuristic)),
+        ]);
+        let summary = workspace_agent_summary(&ws).unwrap();
+        assert_eq!(summary.state, AgentState::Blocked);
+        assert_eq!(summary.blocked_count, 1);
+        assert!(summary.heuristic_only);
+        assert_eq!(blocked_badge(1), "!");
+
+        // Working > Done > Idle > Unknown.
+        let working_vs_done = make_ws(vec![
+            tab(1, Some(AgentState::Done), Some(AgentStateSource::Hook)),
+            tab(2, Some(AgentState::Working), Some(AgentStateSource::Hook)),
+        ]);
+        assert_eq!(workspace_agent_summary(&working_vs_done).unwrap().state, AgentState::Working);
+
+        let done_vs_idle = make_ws(vec![
+            tab(1, Some(AgentState::Idle), Some(AgentStateSource::Hook)),
+            tab(2, Some(AgentState::Done), Some(AgentStateSource::Hook)),
+        ]);
+        assert_eq!(workspace_agent_summary(&done_vs_idle).unwrap().state, AgentState::Done);
+
+        let none_ws = make_ws(vec![tab(1, None, None)]);
+        assert_eq!(workspace_agent_summary(&none_ws), None);
+        assert_eq!(blocked_badge(0), "");
     }
 }

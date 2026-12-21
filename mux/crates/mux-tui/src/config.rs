@@ -536,6 +536,8 @@ pub enum Action {
     ShowHelp,
     ToggleZoom,
     Answer,
+    JumpNextAttention,
+    OpenInbox,
 }
 
 impl Action {
@@ -578,6 +580,8 @@ impl Action {
             Action::ShowHelp => "show-help",
             Action::ToggleZoom => "toggle-zoom",
             Action::Answer => "answer",
+            Action::JumpNextAttention => "jump-attention",
+            Action::OpenInbox => "inbox",
         }
     }
 
@@ -621,6 +625,8 @@ impl Action {
             Action::ShowHelp => "Show help",
             Action::ToggleZoom => "Toggle zoom",
             Action::Answer => "Answer prompt",
+            Action::JumpNextAttention => "Next attention",
+            Action::OpenInbox => "Attention inbox",
         }
     }
 
@@ -664,6 +670,8 @@ impl Action {
             Action::ShowHelp => "Show this key binding help",
             Action::ToggleZoom => "Zoom or unzoom the focused pane",
             Action::Answer => "Inject answer bytes into the focused pane (Down, Up, Enter, 1-9, Ctrl-c)",
+            Action::JumpNextAttention => "Jump to the next blocked, unread, or done agent",
+            Action::OpenInbox => "Open the agent attention and notification inbox",
         }
     }
 
@@ -700,6 +708,7 @@ impl Action {
             | Action::BrowserForward
             | Action::BrowserReload
             | Action::BrowserEditUrl => HelpCategory::Browser,
+            Action::JumpNextAttention | Action::OpenInbox => HelpCategory::Agent,
             Action::ScrollUp
             | Action::ScrollDown
             | Action::Detach
@@ -802,6 +811,9 @@ impl Default for Keys {
                 bind(KeyCode::Char('?'), Action::ShowHelp),
                 bind(KeyCode::Char('z'), Action::ToggleZoom),
                 bind(KeyCode::Char('a'), Action::Answer),
+                bind(KeyCode::Char('!'), Action::JumpNextAttention),
+                alt(KeyCode::Char('!'), Action::JumpNextAttention),
+                bind(KeyCode::Char('N'), Action::OpenInbox),
             ],
         }
     }
@@ -996,6 +1008,8 @@ fn all_actions() -> &'static [Action] {
         Action::ShowHelp,
         Action::ToggleZoom,
         Action::Answer,
+        Action::JumpNextAttention,
+        Action::OpenInbox,
     ]
 }
 
@@ -2507,6 +2521,76 @@ sidebar_rail = 77
             Some(Action::Answer)
         );
         assert!(all_actions().contains(&Action::Answer));
+    }
+
+    #[test]
+    fn default_attention_jump_and_inbox_bindings_round_trip() {
+        let keys = Keys::default();
+        assert_eq!(
+            keys.action_for(&KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE)),
+            Some(Action::JumpNextAttention)
+        );
+        assert_eq!(
+            keys.modeless_action_for(&KeyEvent::new(KeyCode::Char('!'), KeyModifiers::ALT)),
+            Some(Action::JumpNextAttention)
+        );
+        assert_eq!(
+            keys.modeless_action_for(&KeyEvent::new(
+                KeyCode::Char('!'),
+                KeyModifiers::ALT | KeyModifiers::SHIFT
+            )),
+            Some(Action::JumpNextAttention)
+        );
+        assert_eq!(
+            keys.action_for(&KeyEvent::new(KeyCode::Char('N'), KeyModifiers::NONE)),
+            Some(Action::OpenInbox)
+        );
+        assert!(all_actions().contains(&Action::JumpNextAttention));
+        assert!(all_actions().contains(&Action::OpenInbox));
+
+        // Rebindable via config keys and round-trips through to_raw_map.
+        let mut custom = Keys::default();
+        let mut raw = HashMap::new();
+        raw.insert("jump-attention".to_string(), json!(["@", "alt+@"]));
+        raw.insert("inbox".to_string(), json!("I"));
+        custom.apply(&raw);
+        assert_eq!(
+            custom.action_for(&KeyEvent::new(KeyCode::Char('@'), KeyModifiers::NONE)),
+            Some(Action::JumpNextAttention)
+        );
+        assert_eq!(
+            custom.modeless_action_for(&KeyEvent::new(KeyCode::Char('@'), KeyModifiers::ALT)),
+            Some(Action::JumpNextAttention)
+        );
+        assert_eq!(
+            custom.action_for(&KeyEvent::new(KeyCode::Char('I'), KeyModifiers::NONE)),
+            Some(Action::OpenInbox)
+        );
+        let serialized = custom.to_raw_map();
+        let mut rebuilt = Keys::default();
+        rebuilt.apply(&serialized);
+        assert_eq!(
+            rebuilt.action_for(&KeyEvent::new(KeyCode::Char('@'), KeyModifiers::NONE)),
+            Some(Action::JumpNextAttention)
+        );
+        assert_eq!(
+            rebuilt.action_for(&KeyEvent::new(KeyCode::Char('I'), KeyModifiers::NONE)),
+            Some(Action::OpenInbox)
+        );
+
+        // alt_shortcuts = false strips Alt-! while keeping prefix !.
+        let mut no_alt = Keys::default();
+        let mut raw_no_alt = HashMap::new();
+        raw_no_alt.insert("alt_shortcuts".to_string(), json!(false));
+        no_alt.apply(&raw_no_alt);
+        assert_eq!(
+            no_alt.modeless_action_for(&KeyEvent::new(KeyCode::Char('!'), KeyModifiers::ALT)),
+            None
+        );
+        assert_eq!(
+            no_alt.action_for(&KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE)),
+            Some(Action::JumpNextAttention)
+        );
     }
 
     #[test]

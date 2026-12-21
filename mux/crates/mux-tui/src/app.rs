@@ -34,7 +34,7 @@ use crate::browser_input::{BrowserInputDispatcher, BrowserInputEvent, BrowserInp
 use crate::config::{Action, Config, ScrollbarPosition};
 use crate::git_info::GitInfoCache;
 use crate::keys;
-use crate::session::{Session, SurfaceHandle, TreeView};
+use crate::session::{NotificationItem, Session, SurfaceHandle, TreeView};
 use crate::ui::graphics::GraphicPlacement;
 use crate::ui::graphics_writer::GraphicsWriter;
 use crate::ui::input::{InputEvent, TextInput};
@@ -124,6 +124,8 @@ pub enum Hit {
         pane: PaneId,
         delta: isize,
     },
+    /// Status-bar fleet summary badge: opens the Attention Inbox.
+    InboxBadge,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -466,6 +468,8 @@ pub struct App {
     pub tx: Sender<AppEvent>,
     /// Key binding help overlay (`leader ?`), generated from the live keys.
     pub help: Option<crate::help::HelpState>,
+    /// Attention & notification inbox overlay (`leader N`).
+    pub inbox: Option<crate::inbox::InboxState>,
     pub toast: Option<Toast>,
     update_check: crate::update_check::UpdateCheckHandle,
     pub(crate) shake_frames: u8,
@@ -473,6 +477,12 @@ pub struct App {
     /// started. Checked (and lazily expired) in the sidebar render and
     /// the event-loop poll timeout so the pulse disappears on its own.
     pub(crate) flashing: HashMap<WorkspaceId, Instant>,
+    /// Panes with an active border flash pulse (triggered by attention
+    /// jumps or manual flashes), expired alongside `flashing`.
+    pub(crate) flashing_panes: HashMap<PaneId, Instant>,
+    /// Cached unread durable notifications from the daemon, refreshed on
+    /// startup, notification arrival, and acks so `ui::draw` stays non-blocking.
+    pub(crate) unread_notifications: Vec<NotificationItem>,
     pub selection: Option<Selection>,
     pub status_message: Option<String>,
     pub cell_pixels: (u16, u16),
@@ -760,10 +770,13 @@ pub fn run(
         session_manager: None,
         tx,
         help: None,
+        inbox: None,
         toast: None,
         update_check,
         shake_frames: 0,
         flashing: HashMap::new(),
+        flashing_panes: HashMap::new(),
+        unread_notifications: Vec::new(),
         selection: None,
         status_message: initial_status,
         cell_pixels,
@@ -821,6 +834,7 @@ impl App {
         rx: Receiver<AppEvent>,
     ) -> anyhow::Result<()> {
         // Initial layout + draw.
+        self.refresh_unread_notifications();
         let size = terminal.size()?;
         self.sync_layout((size.width, size.height));
         self.draw_terminal(terminal)?;
@@ -978,6 +992,9 @@ impl App {
     fn browser_graphic_occluded(&self, rect: Rect) -> bool {
         self.menu.as_ref().is_some_and(|menu| rects_intersect(rect, menu.rect))
             || self.prompt.as_ref().is_some_and(|prompt| rects_intersect(rect, prompt.rect))
+            || (self.inbox.is_some()
+                && crate::inbox::inbox_rect(self.screen)
+                    .is_some_and(|inbox_rect| rects_intersect(rect, inbox_rect)))
     }
 
     fn refresh_cell_pixels(&mut self, query_fallback: bool) {
@@ -1087,6 +1104,9 @@ impl App {
                 if self.last_browser_hover.is_some_and(|(surface, _, _)| surface == id) {
                     self.last_browser_hover = None;
                 }
+                self.tree = self.session.tree();
+                self.refresh_unread_notifications();
+                self.refresh_open_inbox();
                 Ok(RenderAction::Draw)
             }
             AppEvent::Mux(MuxEvent::Status(message)) => {
@@ -1113,21 +1133,29 @@ impl App {
             AppEvent::Mux(MuxEvent::OscNotification { surface, title, body }) => {
                 let label = self.tree.tab_label(surface).unwrap_or_else(|| "mtyx".to_string());
                 crate::desktop_notify::send(&label, &title, &body);
+                self.refresh_unread_notifications();
+                self.refresh_open_inbox();
                 Ok(RenderAction::Draw)
             }
-            AppEvent::Mux(MuxEvent::Flash { workspace, .. }) => {
-                self.flashing.insert(workspace, Instant::now());
+            AppEvent::Mux(MuxEvent::Flash { workspace, surface }) => {
+                let now = Instant::now();
+                self.flashing.insert(workspace, now);
+                if let Some(surface_id) = surface {
+                    if let Some((pane_id, _)) = self.tab_location(surface_id) {
+                        self.flashing_panes.insert(pane_id, now);
+                    }
+                }
                 Ok(RenderAction::Draw)
             }
             // An agent reported a new state; refresh the tree snapshot and,
-            // when the finder overlay is open, rebuild its item list so the
-            // filtered view updates in real time (AC4). The query, active
-            // state filter, and cursor are preserved by set_items.
+            // when the finder/inbox overlays are open, rebuild their lists so
+            // live agent states update in real time (AC4).
             AppEvent::Mux(MuxEvent::AgentStateChanged { .. }) => {
                 self.tree = self.session.tree();
                 if let Some(finder) = self.finder.as_mut() {
                     finder.set_items(crate::finder::build_items(&self.tree));
                 }
+                self.refresh_open_inbox();
                 Ok(RenderAction::Draw)
             }
             AppEvent::Mux(MuxEvent::ConfigReloadRequested) => {
@@ -1323,6 +1351,9 @@ impl App {
         }
         if self.help.is_some() {
             return self.handle_help_key(key);
+        }
+        if self.inbox.is_some() {
+            return self.handle_inbox_key(key);
         }
         if self.session_manager.is_some() {
             return self.handle_session_manager_key(key);
@@ -1661,6 +1692,14 @@ impl App {
                 self.answer_armed = true;
                 return Ok(RenderAction::Draw);
             }
+            Action::JumpNextAttention => {
+                self.jump_next_attention();
+                return Ok(RenderAction::Draw);
+            }
+            Action::OpenInbox => {
+                self.open_inbox();
+                return Ok(RenderAction::Draw);
+            }
         }
         self.status_message = None;
         Ok(RenderAction::Draw)
@@ -1681,6 +1720,188 @@ impl App {
     fn open_help(&mut self) {
         let entries = crate::help::build_entries(&self.config.keys);
         self.help = Some(crate::help::HelpState::new(entries));
+    }
+
+    fn refresh_unread_notifications(&mut self) {
+        self.unread_notifications = self.session.list_notifications(true);
+    }
+
+    fn refresh_open_inbox(&mut self) {
+        if let Some(inbox) = self.inbox.as_mut() {
+            let items = crate::inbox::build_inbox_items(&self.tree, &self.unread_notifications);
+            inbox.set_items(items);
+        }
+    }
+
+    /// Open the Attention & Notification Inbox overlay (`leader N`), seeded
+    /// from the live tree and unread durable notifications.
+    fn open_inbox(&mut self) {
+        self.tree = self.session.tree();
+        self.refresh_unread_notifications();
+        let items = crate::inbox::build_inbox_items(&self.tree, &self.unread_notifications);
+        self.inbox = Some(crate::inbox::InboxState::new(items));
+    }
+
+    /// Focus a surface across workspaces/screens/panes/tabs and flash its
+    /// workspace rail and pane border so the landing spot is unmistakable.
+    fn jump_to_surface_with_flash(&mut self, surface_id: SurfaceId) -> Option<bool> {
+        for ws in &self.tree.workspaces {
+            for screen in &ws.screens {
+                for pane in &screen.panes {
+                    if let Some(tab_index) =
+                        pane.tabs.iter().position(|tab| tab.surface == surface_id)
+                    {
+                        let blocked =
+                            pane.tabs[tab_index].agent_state == Some(mux_core::AgentState::Blocked);
+                        let ws_id = ws.id;
+                        let pane_id = pane.id;
+                        self.prefix_armed = false;
+                        self.answer_armed = false;
+                        self.session.focus_pane(pane_id);
+                        self.session.select_tab(Some(pane_id), Some(tab_index), None);
+                        self.tree = self.session.tree();
+                        if let Some(surface) = self.active_surface_handle() {
+                            let _ = surface.scroll_to_bottom();
+                        }
+                        let now = Instant::now();
+                        self.flashing.insert(ws_id, now);
+                        self.flashing_panes.insert(pane_id, now);
+                        return Some(blocked);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// 1-keystroke Attention Jump (`Ctrl-b !` / `Alt-!`): cycle through
+    /// `blocked -> unread -> done` across all workspaces/screens/panes/tabs.
+    fn jump_next_attention(&mut self) {
+        self.tree = self.session.tree();
+        self.refresh_unread_notifications();
+        let targets =
+            crate::inbox::collect_attention_targets(&self.tree, &self.unread_notifications);
+        let current = self.active_surface();
+        let Some((idx, target)) = crate::inbox::next_attention_target(&targets, current) else {
+            self.show_toast("No agents need attention".to_string());
+            return;
+        };
+        let target = target.clone();
+        let total = targets.len();
+        self.jump_to_surface_with_flash(target.surface);
+        self.show_toast(crate::inbox::attention_toast_message(&target, idx, total));
+    }
+
+    fn activate_inbox_item(&mut self, item: crate::inbox::InboxItem) {
+        self.inbox = None;
+        let blocked = self.jump_to_surface_with_flash(item.surface).unwrap_or(false);
+        self.session.ack_notification(Some(item.surface), None);
+        self.refresh_unread_notifications();
+        let label = format!("{} · {}", item.workspace_name, item.pane_label);
+        if blocked || item.kind == crate::inbox::InboxItemKind::BlockedAgent {
+            self.show_toast(format!(
+                "Blocked: {} — C-b a to answer",
+                crate::ui::truncate(&label, 34)
+            ));
+        } else {
+            self.show_toast(format!("Jumped to {}", crate::ui::truncate(&label, 40)));
+        }
+    }
+
+    fn handle_inbox_key(&mut self, key: KeyEvent) -> anyhow::Result<RenderAction> {
+        let no_mod = key.modifiers == KeyModifiers::NONE;
+        if key.code == KeyCode::Esc || (key.code == KeyCode::Char('q') && no_mod) {
+            self.inbox = None;
+            return Ok(RenderAction::Draw);
+        }
+        let rows = crate::inbox::InboxState::rows_visible(self.screen).max(1);
+        match key.code {
+            KeyCode::Up => {
+                if let Some(inbox) = self.inbox.as_mut() {
+                    inbox.move_cursor(-1, rows);
+                }
+            }
+            KeyCode::Down => {
+                if let Some(inbox) = self.inbox.as_mut() {
+                    inbox.move_cursor(1, rows);
+                }
+            }
+            KeyCode::Char('k') if no_mod => {
+                if let Some(inbox) = self.inbox.as_mut() {
+                    inbox.move_cursor(-1, rows);
+                }
+            }
+            KeyCode::Char('j') if no_mod => {
+                if let Some(inbox) = self.inbox.as_mut() {
+                    inbox.move_cursor(1, rows);
+                }
+            }
+            KeyCode::PageUp => {
+                if let Some(inbox) = self.inbox.as_mut() {
+                    inbox.move_cursor(-(rows as isize), rows);
+                }
+            }
+            KeyCode::PageDown => {
+                if let Some(inbox) = self.inbox.as_mut() {
+                    inbox.move_cursor(rows as isize, rows);
+                }
+            }
+            KeyCode::Enter => {
+                let selected = self.inbox.as_ref().and_then(|inbox| inbox.selected().cloned());
+                if let Some(item) = selected {
+                    self.activate_inbox_item(item);
+                } else {
+                    self.inbox = None;
+                }
+            }
+            KeyCode::Char('c') if no_mod => {
+                let selected = self.inbox.as_ref().and_then(|inbox| inbox.selected().cloned());
+                if let Some(item) = selected {
+                    match item.kind {
+                        crate::inbox::InboxItemKind::Notification { id, .. } => {
+                            self.session.ack_notification(Some(item.surface), Some(id));
+                        }
+                        crate::inbox::InboxItemKind::BlockedAgent => {
+                            self.session.ack_notification(Some(item.surface), None);
+                        }
+                    }
+                    self.refresh_unread_notifications();
+                    self.refresh_open_inbox();
+                }
+            }
+            KeyCode::Char('C')
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) =>
+            {
+                self.session.ack_notification(None, None);
+                self.refresh_unread_notifications();
+                self.refresh_open_inbox();
+                self.show_toast("Cleared all notifications".to_string());
+            }
+            _ => {}
+        }
+        Ok(RenderAction::Draw)
+    }
+
+    fn handle_inbox_click(&mut self, x: u16, y: u16) -> anyhow::Result<RenderAction> {
+        let screen = self.screen;
+        if let Some(rect) = crate::inbox::inbox_rect(screen) {
+            if !rect.contains(x, y) {
+                self.inbox = None;
+                return Ok(RenderAction::Draw);
+            }
+        }
+        let scroll = self.inbox.as_ref().map(|i| i.scroll).unwrap_or(0);
+        let Some(row) = crate::inbox::inbox_row_at(screen, x, y, scroll) else {
+            return Ok(RenderAction::None);
+        };
+        let item = self.inbox.as_ref().and_then(|inbox| inbox.items.get(row).cloned());
+        if let Some(item) = item {
+            self.activate_inbox_item(item);
+            return Ok(RenderAction::Draw);
+        }
+        Ok(RenderAction::None)
     }
 
     /// Open the session manager overlay (issue #63 L3, `leader S`).
@@ -2778,9 +2999,13 @@ impl App {
             return self.handle_prompt_click(x, y);
         }
 
-        // The help overlay sits above the finder and captures every click.
+        // The help overlay sits above the inbox and finder and captures every click.
         if self.help.is_some() {
             return self.handle_help_click(x, y);
+        }
+
+        if self.inbox.is_some() {
+            return self.handle_inbox_click(x, y);
         }
 
         // An open finder overlay captures the click: a click on a results
@@ -2876,6 +3101,7 @@ impl App {
                     self.drag = Some(Drag::ResizeSplit { horizontal, vertical });
                 }
                 Hit::TabScroll { pane, delta } => self.scroll_tabs(pane, delta),
+                Hit::InboxBadge => self.open_inbox(),
             }
             return Ok(RenderAction::Draw);
         }
@@ -3152,21 +3378,23 @@ impl App {
         }
     }
 
-    /// Whether any workspace currently has a flash pulse within its
+    /// Whether any workspace or pane currently has a flash pulse within its
     /// visible window — used to keep the event-loop poll timeout short
     /// enough that the pulse reliably disappears on its own.
     fn has_active_flash(&self) -> bool {
         let now = Instant::now();
         self.flashing.values().any(|start| flash_active(now.duration_since(*start)))
+            || self.flashing_panes.values().any(|start| flash_active(now.duration_since(*start)))
     }
 
     /// Drops flash entries whose window has elapsed. Returns true if any
     /// were dropped (i.e. a redraw is needed to visually clear them).
     fn expire_flashes(&mut self) -> bool {
         let now = Instant::now();
-        let before = self.flashing.len();
+        let before = self.flashing.len() + self.flashing_panes.len();
         self.flashing.retain(|_, start| flash_active(now.duration_since(*start)));
-        self.flashing.len() != before
+        self.flashing_panes.retain(|_, start| flash_active(now.duration_since(*start)));
+        (self.flashing.len() + self.flashing_panes.len()) != before
     }
 
     /// Shift a pane's tab bar left/right. The renderer clamps to the
@@ -3378,6 +3606,18 @@ impl App {
                 let rows = crate::help::rows_visible(screen).max(1);
                 if let Some(help) = self.help.as_mut() {
                     help.scroll_by(if down { 3 } else { -3 }, rows);
+                }
+                return Ok(RenderAction::Draw);
+            }
+            return Ok(RenderAction::None);
+        }
+        if self.inbox.is_some() {
+            let screen = self.screen;
+            let inside = crate::inbox::inbox_rect(screen).is_some_and(|rect| rect.contains(x, y));
+            if inside {
+                let rows = crate::inbox::InboxState::rows_visible(screen).max(1);
+                if let Some(inbox) = self.inbox.as_mut() {
+                    inbox.move_cursor(if down { 1 } else { -1 }, rows);
                 }
                 return Ok(RenderAction::Draw);
             }

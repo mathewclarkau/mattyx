@@ -19,6 +19,7 @@ use mux_vt::{Callbacks, RenderState, Terminal};
 use serde_json::{json, Value};
 
 use super::tree::{parse_tree, TreeView};
+use super::NotificationItem;
 
 /// Issue #88 bumped the protocol to 7 (input-ACK capability for
 /// confirmed `send`); the attach client itself does not use confirmed
@@ -592,6 +593,28 @@ impl RemoteSession {
         }
         Ok(tree)
     }
+
+    /// Issue `list-notifications` over the control socket, returning an empty
+    /// list if an older server rejects the command.
+    pub fn list_notifications(&self, unread_only: bool) -> Vec<NotificationItem> {
+        let Ok(data) = self.request(json!({
+            "cmd": "list-notifications",
+            "client": Value::Null,
+            "surface": Value::Null,
+            "unread_only": unread_only,
+        })) else {
+            return Vec::new();
+        };
+        parse_notifications(&data)
+    }
+
+    pub fn ack_notification(&self, surface: Option<SurfaceId>, notification_id: Option<u64>) {
+        let _ = self.request(json!({
+            "cmd": "notify-ack",
+            "surface": surface,
+            "notification_id": notification_id,
+        }));
+    }
 }
 
 impl Drop for RemoteSession {
@@ -676,6 +699,27 @@ fn write_bytes_request(surface: SurfaceId, encoded: &str) -> Value {
 
 fn hex_color(color: Rgb) -> String {
     format!("#{:02x}{:02x}{:02x}", color.r, color.g, color.b)
+}
+
+pub(crate) fn parse_notifications(data: &Value) -> Vec<NotificationItem> {
+    let Some(items) = data.get("notifications").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out: Vec<NotificationItem> = items
+        .iter()
+        .filter_map(|item| {
+            Some(NotificationItem {
+                id: item.get("id")?.as_u64()?,
+                surface: item.get("surface")?.as_u64()?,
+                title: item.get("title").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+                body: item.get("body").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+                timestamp_ms: item.get("timestamp_ms").and_then(|v| v.as_u64()).unwrap_or(0),
+                unread: item.get("unread").and_then(|v| v.as_bool()).unwrap_or(true),
+            })
+        })
+        .collect();
+    out.sort_by_key(|item| item.id);
+    out
 }
 
 fn parse_browser_frame(value: &Value) -> Option<RemoteBrowserFrame> {
@@ -906,5 +950,124 @@ mod tests {
         assert!(msg.contains("protocol 10"), "got: {msg}");
         assert!(msg.contains("requires protocol 9"), "got: {msg}");
         assert!(msg.contains("client is older"), "got: {msg}");
+    }
+
+    #[test]
+    fn parse_notifications_reads_wire_shape_ordered_by_id() {
+        let data = json!({
+            "notifications": [
+                {
+                    "id": 5,
+                    "surface": 2,
+                    "title": "Agent",
+                    "body": "Second",
+                    "timestamp_ms": 200,
+                    "unread": true
+                },
+                {
+                    "id": 2,
+                    "surface": 1,
+                    "title": "Build",
+                    "body": "First",
+                    "timestamp_ms": 100,
+                    "unread": false
+                }
+            ]
+        });
+        let items = parse_notifications(&data);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].id, 2);
+        assert_eq!(items[0].surface, 1);
+        assert_eq!(items[0].title, "Build");
+        assert_eq!(items[0].body, "First");
+        assert_eq!(items[0].timestamp_ms, 100);
+        assert!(!items[0].unread);
+        assert_eq!(items[1].id, 5);
+        assert!(items[1].unread);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_list_notifications_parses_reply_and_falls_back_on_unknown_cmd() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        static NEXT_SOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = NEXT_SOCK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "mtyx-notify-rpc-test-{}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("mux.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let reader = BufReader::new(stream.try_clone().unwrap());
+            let mut list_calls = 0usize;
+            for line in reader.lines() {
+                let Ok(line) = line else { break };
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let id = req["id"].as_u64().unwrap_or(1);
+                let reply = match req["cmd"].as_str() {
+                    Some("identify") => json!({
+                        "id": id,
+                        "ok": true,
+                        "data": {"app": "mtyx", "protocol": SUPPORTED_PROTOCOL_VERSION}
+                    }),
+                    Some("subscribe") | Some("notify-ack") => {
+                        json!({"id": id, "ok": true, "data": {}})
+                    }
+                    Some("list-notifications") => {
+                        list_calls += 1;
+                        if list_calls == 1 {
+                            assert_eq!(req["unread_only"], json!(true));
+                            json!({
+                                "id": id,
+                                "ok": true,
+                                "data": {
+                                    "notifications": [{
+                                        "id": 7,
+                                        "surface": 4,
+                                        "title": "Claude",
+                                        "body": "Allow bash?",
+                                        "timestamp_ms": 12345,
+                                        "unread": true
+                                    }]
+                                }
+                            })
+                        } else {
+                            json!({"id": id, "ok": false, "error": "unknown command"})
+                        }
+                    }
+                    _ => json!({"id": id, "ok": false, "error": "unexpected"}),
+                };
+                let is_last = req["cmd"].as_str() == Some("notify-ack");
+                if writeln!(stream, "{reply}").is_err() {
+                    break;
+                }
+                let _ = stream.flush();
+                if is_last {
+                    break;
+                }
+            }
+        });
+
+        let session = RemoteSession::connect(&sock).unwrap();
+        let items = session.list_notifications(true);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, 7);
+        assert_eq!(items[0].surface, 4);
+        assert_eq!(items[0].body, "Allow bash?");
+
+        // Second call simulates an older server returning unknown command.
+        let fallback = session.list_notifications(false);
+        assert!(fallback.is_empty());
+
+        session.ack_notification(Some(4), Some(7));
+        drop(session);
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
