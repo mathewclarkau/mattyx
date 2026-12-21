@@ -3128,16 +3128,38 @@ impl App {
 
     fn paste_from_clipboard(&mut self) -> RenderAction {
         self.selection = None;
-        if let Some(text) =
-            resolve_paste_text(crate::clipboard::read_text(), self.internal_clipboard.as_deref())
-        {
-            self.paste_into_active_target(&text)
-        } else if let Some(payload) = crate::clipboard::image_paste_payload() {
-            self.paste(&payload);
-            RenderAction::Draw
+        let system = crate::clipboard::read_text();
+        // `image_paste_payload()` spawns a clipboard tool and writes the PNG
+        // to disk, so only probe it once the system clipboard holds no text.
+        let image = if system.as_deref().is_none_or(str::is_empty) {
+            crate::clipboard::image_paste_payload()
         } else {
-            self.show_toast("Clipboard empty".to_string());
-            RenderAction::Draw
+            None
+        };
+        match resolve_paste_text(
+            system,
+            image,
+            self.internal_clipboard.as_deref(),
+            crate::clipboard::is_ssh_session(),
+        ) {
+            PasteText::System(text) => self.paste_into_active_target(&text),
+            PasteText::Image(payload) => {
+                self.paste(&payload);
+                RenderAction::Draw
+            }
+            PasteText::Internal(text) => {
+                // Name the source: over SSH the buffer stands in for a host
+                // clipboard no local tool can read.
+                self.show_toast("Pasted from mtyx buffer".to_string());
+                let _ = self.paste_into_active_target(&text);
+                // `paste_into_active_target` returns `None` for a plain pane;
+                // force a draw so the toast is visible immediately.
+                RenderAction::Draw
+            }
+            PasteText::Empty => {
+                self.show_toast("Clipboard empty".to_string());
+                RenderAction::Draw
+            }
         }
     }
 
@@ -3673,10 +3695,36 @@ fn copy_toast_message(base: &str, local_ok: bool, ssh: bool) -> String {
     }
 }
 
-fn resolve_paste_text(system: Option<String>, internal: Option<&str>) -> Option<String> {
-    system
-        .filter(|text| !text.is_empty())
-        .or_else(|| internal.filter(|text| !text.is_empty()).map(str::to_string))
+/// What `paste_from_clipboard` sends to the focused target, in priority
+/// order: system text, then an image on the system clipboard, then the
+/// in-memory copy buffer. The buffer carries a copy across SSH, where no
+/// local tool can read the host clipboard, so it is the fallback of last
+/// resort and is consulted only over SSH: outside SSH a failed system read
+/// means the clipboard is really empty, and stale buffer text must not be
+/// pasted.
+#[derive(Debug, PartialEq, Eq)]
+enum PasteText {
+    System(String),
+    Image(String),
+    Internal(String),
+    Empty,
+}
+
+fn resolve_paste_text(
+    system: Option<String>,
+    image: Option<String>,
+    internal: Option<&str>,
+    ssh: bool,
+) -> PasteText {
+    if let Some(text) = system.filter(|text| !text.is_empty()) {
+        PasteText::System(text)
+    } else if let Some(payload) = image {
+        PasteText::Image(payload)
+    } else if let Some(text) = internal.filter(|text| !text.is_empty() && ssh) {
+        PasteText::Internal(text.to_string())
+    } else {
+        PasteText::Empty
+    }
 }
 
 #[cfg(test)]
@@ -3788,16 +3836,46 @@ mod tests {
     }
 
     #[test]
-    fn resolve_paste_text_prefers_system_clipboard_then_internal_fallback() {
+    fn resolve_paste_text_prefers_nonempty_system_text() {
+        use super::PasteText;
         assert_eq!(
-            super::resolve_paste_text(Some("sys".to_string()), Some("internal")),
-            Some("sys".to_string())
+            super::resolve_paste_text(
+                Some("sys".to_string()),
+                Some("@/tmp/img.png".to_string()),
+                Some("internal"),
+                true
+            ),
+            PasteText::System("sys".to_string())
         );
+        // Empty system text is treated as absent (same rule the contributor had).
         assert_eq!(
-            super::resolve_paste_text(None, Some("internal")),
-            Some("internal".to_string())
+            super::resolve_paste_text(Some(String::new()), None, Some("internal"), true),
+            PasteText::Internal("internal".to_string())
         );
-        assert_eq!(super::resolve_paste_text(None, Some("")), None);
-        assert_eq!(super::resolve_paste_text(None, None), None);
+    }
+
+    #[test]
+    fn image_paste_beats_internal_buffer_even_over_ssh() {
+        use super::PasteText;
+        assert_eq!(
+            super::resolve_paste_text(None, Some("@/tmp/img.png".to_string()), Some("internal"), true),
+            PasteText::Image("@/tmp/img.png".to_string())
+        );
+    }
+
+    #[test]
+    fn internal_buffer_is_pasted_only_over_ssh() {
+        use super::PasteText;
+        assert_eq!(
+            super::resolve_paste_text(None, None, Some("internal"), true),
+            PasteText::Internal("internal".to_string())
+        );
+        // Outside SSH a failed system read means empty: never serve the buffer.
+        assert_eq!(
+            super::resolve_paste_text(None, None, Some("internal"), false),
+            PasteText::Empty
+        );
+        assert_eq!(super::resolve_paste_text(None, None, Some(""), true), PasteText::Empty);
+        assert_eq!(super::resolve_paste_text(None, None, None, false), PasteText::Empty);
     }
 }

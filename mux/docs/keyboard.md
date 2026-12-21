@@ -75,7 +75,7 @@ These chords are handled by mtyx and do not need the prefix. They are not in the
 | Binding | Action |
 | --- | --- |
 | `Ctrl-Shift-C` or `Cmd-C` | Copy the current selection |
-| `Ctrl-Shift-V` or `Cmd-V` | Paste the system clipboard (or internal buffer) into the focused pane |
+| `Ctrl-Shift-V` or `Cmd-V` | Paste the system clipboard (or the internal buffer over SSH) into the focused pane |
 | `Ctrl-b ]` | Prefix paste from the system clipboard or internal buffer (works over SSH without X11/Wayland) |
 | `Ctrl-b m` | Toggle mouse capture on/off (shows `MOUSE OFF (C-b m)` in the status bar) |
 
