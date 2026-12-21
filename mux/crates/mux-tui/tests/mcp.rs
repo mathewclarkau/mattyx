@@ -689,8 +689,126 @@ fn mcp_speaks_filtered_subscribe_and_list_notifications_wire_contract() {
     let sub_wire = seen_reqs.iter().find(|r| r["cmd"] == json!("subscribe")).unwrap();
     assert_eq!(
         sub_wire["events"],
-        json!(["agent-state-changed", "notification", "surface-exited", "tree-changed"])
+        json!([
+            "agent-state-changed",
+            "notification",
+            "osc-notification",
+            "surface-exited",
+            "tree-changed"
+        ])
     );
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mcp_live_osc_notification_on_hook_surface_notifies_subscriber_and_lists() {
+    let server = HeadlessServer::start("mcp-live-osc");
+    let nw = run_cli(&server.socket, &["new-workspace", "--name", "osc-ws"]);
+    assert!(nw.status.success(), "new-workspace failed: {nw:?}");
+
+    let mut client = McpClient::spawn(&server.socket, &[]);
+    let (res_list, _) = client.request(1, "resources/list", json!({}));
+    let resources = res_list["result"]["resources"].as_array().unwrap();
+    let surface_uri = resources
+        .iter()
+        .find_map(|r| {
+            let u = r["uri"].as_str()?;
+            u.starts_with("mtyx://surface/").then(|| u.to_string())
+        })
+        .expect("expected a surface screen resource");
+    let surface_id: u64 = surface_uri
+        .strip_prefix("mtyx://surface/")
+        .unwrap()
+        .strip_suffix("/screen")
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // Put the surface at hook authority so an OSC 9 notification's `detected`
+    // agent-state report is rejected and does NOT emit `agent-state-changed`.
+    // That ensures `notifications/resources/updated` must come from live
+    // `osc-notification` passing through `mux-core`'s server-side filter.
+    let rep = run_cli(
+        &server.socket,
+        &[
+            "report-agent",
+            "--surface",
+            &surface_id.to_string(),
+            "--state",
+            "working",
+            "--source",
+            "hook",
+        ],
+    );
+    assert!(rep.status.success(), "report-agent failed: {rep:?}");
+
+    let (sub_resp, _) =
+        client.request(2, "resources/subscribe", json!({ "uri": surface_uri }));
+    assert_eq!(sub_resp["result"], json!({}));
+
+    // Emit a live OSC 9 notification inside the PTY via `send_input`.
+    let (send_resp, mut early_notifs) = client.request(
+        3,
+        "tools/call",
+        json!({
+            "name": "send_input",
+            "arguments": {
+                "surface": surface_id,
+                "text": "printf '\\033]9;LIVE_OSC_ONLY\\007'\n",
+                "confirm": true,
+                "timeout_ms": 5000
+            }
+        }),
+    );
+    assert_eq!(
+        send_resp["result"]["isError"],
+        json!(false),
+        "send_input failed: {send_resp}"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_surface_update = early_notifs.iter().any(|n| {
+        n["method"] == json!("notifications/resources/updated")
+            && n["params"]["uri"] == json!(surface_uri)
+    });
+    while !saw_surface_update && Instant::now() < deadline {
+        if let Some(msg) = client.recv_timeout(Duration::from_millis(200)) {
+            if msg["method"] == json!("notifications/resources/updated")
+                && msg["params"]["uri"] == json!(surface_uri)
+            {
+                saw_surface_update = true;
+            }
+            early_notifs.push(msg);
+        }
+    }
+    assert!(
+        saw_surface_update,
+        "expected notifications/resources/updated for live OSC 9 on hook-controlled surface, got: {early_notifs:?}"
+    );
+
+    // Confirm the durable notification also appears in `list_notifications`.
+    let (ln_resp, _) = client.request(
+        4,
+        "tools/call",
+        json!({
+            "name": "list_notifications",
+            "arguments": { "surface": surface_id, "unread_only": true }
+        }),
+    );
+    assert_eq!(ln_resp["result"]["isError"], json!(false), "list_notifications failed: {ln_resp}");
+    let payload: Value =
+        serde_json::from_str(ln_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let notifications = payload["notifications"].as_array().unwrap();
+    assert!(
+        notifications.iter().any(|n| {
+            n["surface"] == json!(surface_id)
+                && n["body"] == json!("LIVE_OSC_ONLY")
+                && n["unread"] == json!(true)
+        }),
+        "expected LIVE_OSC_ONLY in list_notifications: {payload}"
+    );
+
+    let status = client.close_and_wait();
+    assert!(status.success(), "mtyx mcp should shut down cleanly on EOF");
 }

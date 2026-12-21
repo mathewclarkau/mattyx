@@ -36,6 +36,7 @@ const SUB_READ_TIMEOUT: Duration = Duration::from_millis(100);
 const SUBSCRIBE_EVENTS: &[&str] = &[
     "agent-state-changed",
     "notification",
+    "osc-notification",
     "surface-exited",
     "tree-changed",
 ];
@@ -2854,7 +2855,13 @@ mod tests {
         assert_eq!(sent[0]["cmd"], json!("subscribe"));
         assert_eq!(
             sent[0]["events"],
-            json!(["agent-state-changed", "notification", "surface-exited", "tree-changed"])
+            json!([
+                "agent-state-changed",
+                "notification",
+                "osc-notification",
+                "surface-exited",
+                "tree-changed"
+            ])
         );
         drop(sent);
 

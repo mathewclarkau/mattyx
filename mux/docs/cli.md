@@ -60,7 +60,7 @@ is reachable, `mtyx mcp` writes a diagnostic to `stderr` and exits with code
 Clients can call `resources/subscribe` and `resources/unsubscribe` for any
 session tree or surface screen URI. `mtyx mcp` maintains a single background
 subscription connection using filtered `subscribe`
-(`events: ["agent-state-changed", "notification", "surface-exited", "tree-changed"]`)
+(`events: ["agent-state-changed", "notification", "osc-notification", "surface-exited", "tree-changed"]`)
 and emits `notifications/resources/updated` whenever a subscribed resource
 updates. If connected to an older daemon that ignores server-side event
 filtering, extra events (such as high-frequency `surface-output`) are filtered
