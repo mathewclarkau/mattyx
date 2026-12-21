@@ -2499,6 +2499,46 @@ reattaching to remote session {session_id} on {host} \
         records
     }
 
+    /// Stored notifications paired with whether `client` has not yet read
+    /// each record (`record.id > last_read`), optionally restricted to one
+    /// surface and/or unread-only, ordered by `id` ascending.
+    pub fn list_notifications(
+        &self,
+        client: &str,
+        surface: Option<SurfaceId>,
+        unread_only: bool,
+    ) -> Vec<(crate::notify::NotificationRecord, bool)> {
+        let reads = self.notification_reads.lock().unwrap();
+        let marks = reads.get(client);
+        let mark_for = |s: SurfaceId| marks.and_then(|m| m.get(&s).copied()).unwrap_or(0);
+        let rings = self.notifications.lock().unwrap();
+        let mut records: Vec<_> = match surface {
+            Some(s) => {
+                let mark = mark_for(s);
+                rings
+                    .get(&s)
+                    .map(|ring| {
+                        ring.records()
+                            .filter(|r| !unread_only || r.id > mark)
+                            .map(|r| (r.clone(), r.id > mark))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            }
+            None => rings
+                .iter()
+                .flat_map(|(s, ring)| {
+                    let mark = mark_for(*s);
+                    ring.records()
+                        .filter(move |r| !unread_only || r.id > mark)
+                        .map(move |r| (r.clone(), r.id > mark))
+                })
+                .collect(),
+        };
+        records.sort_by_key(|(r, _)| r.id);
+        records
+    }
+
     /// Mark notifications read for `client` (issue #92). With `id: None`
     /// the mark advances to the pane's latest stored id (ack all); with
     /// `id: Some(n)` it advances to `max(current, n)`, so re-acking an
@@ -5365,6 +5405,55 @@ mod tests {
         assert!(mux.notifications_for(7).is_empty());
         assert_eq!(mux.client_read_mark("d", 7), None);
         assert_eq!(mux.notifications_for(8).len(), 1);
+    }
+
+    #[test]
+    fn list_notifications_filters_by_client_surface_and_unread() {
+        let mux = test_mux();
+        let n1 = mux.record_notification(10, "t1".into(), "b1".into());
+        let n2 = mux.record_notification(20, "t2".into(), "b2".into());
+        let n3 = mux.record_notification(10, "t3".into(), "b3".into());
+
+        // Ack n1 on surface 10 for alice only.
+        mux.ack_notifications("alice", Some(10), Some(n1.id));
+
+        // All notifications for alice: sorted by id ascending, n1 is read, n2 and n3 unread.
+        let all_alice = mux.list_notifications("alice", None, false);
+        assert_eq!(
+            all_alice.iter().map(|(r, u)| (r.id, r.surface, *u)).collect::<Vec<_>>(),
+            vec![(n1.id, 10, false), (n2.id, 20, true), (n3.id, 10, true)]
+        );
+
+        // Unread-only for alice excludes n1.
+        let unread_alice = mux.list_notifications("alice", None, true);
+        assert_eq!(
+            unread_alice.iter().map(|(r, u)| (r.id, r.surface, *u)).collect::<Vec<_>>(),
+            vec![(n2.id, 20, true), (n3.id, 10, true)]
+        );
+
+        // Surface filter + all for alice shows both n1 (read) and n3 (unread).
+        let s10_alice = mux.list_notifications("alice", Some(10), false);
+        assert_eq!(
+            s10_alice.iter().map(|(r, u)| (r.id, *u)).collect::<Vec<_>>(),
+            vec![(n1.id, false), (n3.id, true)]
+        );
+
+        // Surface filter + unread-only for alice shows only n3.
+        let s10_unread = mux.list_notifications("alice", Some(10), true);
+        assert_eq!(
+            s10_unread.iter().map(|(r, u)| (r.id, *u)).collect::<Vec<_>>(),
+            vec![(n3.id, true)]
+        );
+
+        // Client bob has independent read state: all three are unread.
+        let all_bob = mux.list_notifications("bob", None, false);
+        assert_eq!(
+            all_bob.iter().map(|(r, u)| (r.id, *u)).collect::<Vec<_>>(),
+            vec![(n1.id, true), (n2.id, true), (n3.id, true)]
+        );
+
+        // Unknown surface yields empty vec.
+        assert!(mux.list_notifications("alice", Some(999), false).is_empty());
     }
 
     // ---- Issue #217: a closed surface's agent/notification rows are purged ----
