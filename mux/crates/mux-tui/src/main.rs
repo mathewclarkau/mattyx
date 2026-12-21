@@ -30,6 +30,7 @@ mod host_colors;
 mod inbox;
 mod keys;
 mod machine;
+mod mcp;
 mod opencode_hook;
 mod pi_hook;
 mod plugin;
@@ -185,6 +186,7 @@ USAGE:
   mtyx plugin <subcommand> Manage mtyx-plugin.toml manifests (see below)
   mtyx ssh <host> [OPTS]   Open a remote workspace over SSH (see below)
   mtyx machine <subcommand>  Manage saved SSH machines (see below)
+  mtyx mcp [OPTIONS]       Run the native MCP stdio server against a session
   mtyx update [--check]    Update mtyx to the latest release (or check only)
 
 OPTIONS:
@@ -547,6 +549,18 @@ UPDATE (issues #132, #133)
       SSH/remote `mtyxd-remote` binaries on remote hosts are out of scope for
       `mtyx update` — they re-upload automatically on the next
       `mtyx ssh <host>` after the local binary upgrades.
+
+MCP SERVER
+  mtyx mcp [--session <name> | --socket <path>] [--read-only]
+      Run a native Model Context Protocol (MCP) JSON-RPC 2.0 server over
+      stdin/stdout connected to a live mtyx session. Exposes agent-factory
+      tools (list_workspaces, read_screen, read_agent, wait_agent_status,
+      wait_for, list_notifications, spawn_agent, prompt_agent, send_input),
+      session/surface resources (mtyx://session/<session>/tree and
+      mtyx://surface/<id>/screen), and filtered resource subscriptions.
+      With --read-only, write tools (spawn_agent, prompt_agent, send_input)
+      are omitted from tools/list and rejected if called. Diagnostics go
+      only to stderr; stdout carries exclusively JSON-RPC 2.0 frames.
 ";
 
 /// Full help text. The CLI VERBS name list is generated from
@@ -996,6 +1010,7 @@ fn main() {
             && first != "agent"
             && first != "ssh"
             && first != "machine"
+            && first != "mcp"
             && first != "socket-watchdog"
             && first != "update"
         {
@@ -1057,6 +1072,9 @@ fn main() {
             "--json" => command_index += 1,
             _ => break,
         }
+    }
+    if raw_args.get(command_index).map(String::as_str) == Some("mcp") {
+        std::process::exit(mcp::run(&raw_args, command_index));
     }
     if raw_args.get(command_index).map(String::as_str) == Some("workspace-color") {
         if raw_args.len() != command_index + 3 {
