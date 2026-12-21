@@ -272,7 +272,19 @@ fn format_osc52_for_env(text: &str, in_tmux: bool, in_screen: bool) -> String {
     if in_tmux {
         format!("\x1bPtmux;\x1b\x1b]52;c;{encoded}\x1b\x1b\\\x1b\\")
     } else if in_screen {
-        format!("\x1bP\x1b]52;c;{encoded}\x1b\\\x1b\\")
+        // Screen has no tmux-style ESC-doubling convention, so the inner OSC
+        // must stand on its own inside the DCS and must not carry an ST:
+        // `ESC \` is also the DCS terminator, so an ST-terminated OSC here
+        // closes the DCS early and orphans the closing ST
+        // (`ESC P ESC ]52;c;<b64> ESC \ ESC \` parses as a DCS followed by a
+        // stray ST). BEL ends the OSC without touching the DCS, leaving
+        // exactly one ST to pair with the opening `ESC P`:
+        //   1b 50                  ESC P     open DCS
+        //   1b 5d 35 32 3b 63 3b   ESC ]52;c;   OSC 52, selection `c`
+        //   <b64>                            base64 payload
+        //   07                     BEL       close OSC (DCS still open)
+        //   1b 5c                  ESC \     close DCS
+        format!("\x1bP\x1b]52;c;{encoded}\x07\x1b\\")
     } else {
         format!("\x1b]52;c;{encoded}\x1b\\")
     }
@@ -433,11 +445,26 @@ mod tests {
         );
         assert_eq!(
             format_osc52_for_env("hello", false, true),
-            "\x1bP\x1b]52;c;aGVsbG8=\x1b\\\x1b\\"
+            "\x1bP\x1b]52;c;aGVsbG8=\x07\x1b\\"
         );
+        // `format_osc52` never passes both (in_screen implies !in_tmux); this
+        // pins the pure function's own precedence: tmux wins.
         assert_eq!(
             format_osc52_for_env("hello", true, true),
             "\x1bPtmux;\x1b\x1b]52;c;aGVsbG8=\x1b\x1b\\\x1b\\"
         );
+    }
+
+    #[test]
+    fn screen_dcs_osc52_is_bel_terminated_with_a_single_closing_st() {
+        // Byte table on the screen branch of `format_osc52_for_env`: the OSC
+        // ends with BEL so the only ST in the sequence is the one closing the DCS.
+        let out = format_osc52_for_env("hello", false, true);
+        assert_eq!(out, "\x1bP\x1b]52;c;aGVsbG8=\x07\x1b\\");
+        assert!(out.starts_with("\x1bP\x1b]52;c;"), "DCS opens directly onto the OSC");
+        assert!(out.ends_with("\x07\x1b\\"), "BEL closes the OSC, ST closes the DCS");
+        assert_eq!(out.matches("\x1b\\").count(), 1, "exactly one ST; a second would be orphaned");
+        assert_eq!(out.matches("\x07").count(), 1, "exactly one BEL terminates the inner OSC");
+        assert_eq!(out.matches("\x1b]").count(), 1, "a single OSC introducer");
     }
 }
