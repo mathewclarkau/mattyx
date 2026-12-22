@@ -1613,6 +1613,7 @@ fn mux_event_filter_key(event: &MuxEvent) -> (&'static str, Option<SurfaceId>) {
         MuxEvent::Empty => ("empty", None),
         MuxEvent::AgentStateChanged { surface, .. } => ("agent-state-changed", Some(*surface)),
         MuxEvent::OscNotification { surface, .. } => ("osc-notification", Some(*surface)),
+        MuxEvent::ClipboardStore { surface, .. } => ("clipboard-store", Some(*surface)),
     }
 }
 
@@ -1675,6 +1676,11 @@ fn mux_event_json(event: &MuxEvent) -> Value {
             "surface": surface,
             "title": title,
             "body": body,
+        }),
+        MuxEvent::ClipboardStore { surface, text } => json!({
+            "event": "clipboard-store",
+            "surface": surface,
+            "text": text,
         }),
     }
 }
@@ -4546,6 +4552,7 @@ mod tests {
                 },
             },
             MuxEvent::OscNotification { surface: 9, title: "t".into(), body: "b".into() },
+            MuxEvent::ClipboardStore { surface: 10, text: "hello".into() },
         ];
         for ev in events {
             let value = mux_event_json(&ev);

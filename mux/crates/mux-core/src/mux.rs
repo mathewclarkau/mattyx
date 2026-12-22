@@ -76,6 +76,11 @@ pub enum MuxEvent {
         workspace: WorkspaceId,
         surface: Option<SurfaceId>,
     },
+    /// A child PTY wrote text to the host clipboard via OSC 52 (`\x1b]52;c;<b64>...`).
+    ClipboardStore {
+        surface: SurfaceId,
+        text: String,
+    },
 }
 
 /// A subscriber's running count of the [`MuxEvent`]s [`Mux::emit`] could not

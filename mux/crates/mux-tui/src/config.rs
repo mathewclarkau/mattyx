@@ -538,6 +538,8 @@ pub enum Action {
     Answer,
     JumpNextAttention,
     OpenInbox,
+    Paste,
+    ToggleMouse,
 }
 
 impl Action {
@@ -582,6 +584,8 @@ impl Action {
             Action::Answer => "answer",
             Action::JumpNextAttention => "jump-attention",
             Action::OpenInbox => "inbox",
+            Action::Paste => "paste",
+            Action::ToggleMouse => "toggle-mouse",
         }
     }
 
@@ -627,6 +631,8 @@ impl Action {
             Action::Answer => "Answer prompt",
             Action::JumpNextAttention => "Next attention",
             Action::OpenInbox => "Attention inbox",
+            Action::Paste => "Paste clipboard",
+            Action::ToggleMouse => "Toggle mouse capture",
         }
     }
 
@@ -672,6 +678,10 @@ impl Action {
             Action::Answer => "Inject answer bytes into the focused pane (Down, Up, Enter, 1-9, Ctrl-c)",
             Action::JumpNextAttention => "Jump to the next blocked, unread, or done agent",
             Action::OpenInbox => "Open the agent attention and notification inbox",
+            Action::Paste => "Paste from system or internal clipboard into the focused pane",
+            Action::ToggleMouse => {
+                "Toggle mouse capture (off lets the host terminal select & copy natively)"
+            }
         }
     }
 
@@ -697,7 +707,8 @@ impl Action {
             | Action::ResizeGrow
             | Action::ResizeShrink
             | Action::ToggleZoom
-            | Action::Answer => HelpCategory::Pane,
+            | Action::Answer
+            | Action::Paste => HelpCategory::Pane,
             Action::NewTab
             | Action::NewBrowserTab
             | Action::NextTab
@@ -714,7 +725,8 @@ impl Action {
             | Action::Detach
             | Action::OpenFuzzyFinder
             | Action::OpenSessionManager
-            | Action::ShowHelp => HelpCategory::Misc,
+            | Action::ShowHelp
+            | Action::ToggleMouse => HelpCategory::Misc,
         }
     }
 }
@@ -814,6 +826,8 @@ impl Default for Keys {
                 bind(KeyCode::Char('!'), Action::JumpNextAttention),
                 alt(KeyCode::Char('!'), Action::JumpNextAttention),
                 bind(KeyCode::Char('N'), Action::OpenInbox),
+                bind(KeyCode::Char(']'), Action::Paste),
+                bind(KeyCode::Char('m'), Action::ToggleMouse),
             ],
         }
     }
@@ -1010,6 +1024,8 @@ fn all_actions() -> &'static [Action] {
         Action::Answer,
         Action::JumpNextAttention,
         Action::OpenInbox,
+        Action::Paste,
+        Action::ToggleMouse,
     ]
 }
 
@@ -2590,6 +2606,33 @@ sidebar_rail = 77
         assert_eq!(
             no_alt.action_for(&KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE)),
             Some(Action::JumpNextAttention)
+        );
+    }
+
+    #[test]
+    fn default_paste_and_toggle_mouse_bindings_roundtrip() {
+        let keys = Keys::default();
+        assert_eq!(
+            keys.action_for(&KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE)),
+            Some(Action::Paste)
+        );
+        assert_eq!(
+            keys.action_for(&KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE)),
+            Some(Action::ToggleMouse)
+        );
+        assert!(all_actions().contains(&Action::Paste));
+        assert!(all_actions().contains(&Action::ToggleMouse));
+
+        let raw = keys.to_raw_map();
+        let mut roundtripped = Keys::default();
+        roundtripped.apply(&raw);
+        assert_eq!(
+            roundtripped.action_for(&KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE)),
+            Some(Action::Paste)
+        );
+        assert_eq!(
+            roundtripped.action_for(&KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE)),
+            Some(Action::ToggleMouse)
         );
     }
 

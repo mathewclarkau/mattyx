@@ -6,7 +6,7 @@ Implemented event lines can appear on two stream types:
 
 | Stream           | How to start             | Event names                                                                                                      |
 | ---------------- | ------------------------ | ---------------------------------------------------------------------------------------------------------------- |
-| Subscribe stream | `subscribe` command      | `tree-changed`, `surface-output`, `surface-resized`, `surface-exited`, `title-changed`, `bell`, `flash`, `scroll-changed`, `config-reload-requested`, `window-title-requested`, `empty` |
+| Subscribe stream | `subscribe` command      | `tree-changed`, `surface-output`, `surface-resized`, `surface-exited`, `title-changed`, `bell`, `clipboard-store`, `flash`, `scroll-changed`, `config-reload-requested`, `window-title-requested`, `empty` |
 | Attach stream v5 | `attach-surface` command | `vt-state`, `output`, `detached`                                                                                 |
 | Attach stream v6 | `attach-surface` command | `vt-state`, `resized`, `output`, `detached`                                                                      |
 
@@ -162,6 +162,28 @@ Example:
 
 ```json
 { "event": "bell", "surface": 1 }
+```
+
+### clipboard-store
+
+| Field  | Value             |
+| ------ | ----------------- |
+| event  | `clipboard-store` |
+| status | implemented       |
+| since  | protocol 9        |
+
+Payload:
+
+```text
+object{event:"clipboard-store",surface:Id,text:String}
+```
+
+Meaning: A PTY surface wrote text to the clipboard via OSC 52 (`\x1b]52;c;<b64>...`). Frontends may forward `text` to the host clipboard.
+
+Example:
+
+```json
+{ "event": "clipboard-store", "surface": 1, "text": "hello" }
 ```
 
 ### flash

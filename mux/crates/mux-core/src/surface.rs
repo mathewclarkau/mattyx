@@ -663,6 +663,17 @@ impl Surface {
                     }
                 }
             })),
+            on_clipboard_store: Some(Box::new({
+                let mux = mux.clone();
+                move |text| {
+                    if let Some(mux) = mux.upgrade() {
+                        mux.emit(MuxEvent::ClipboardStore {
+                            surface: id,
+                            text: text.to_string(),
+                        });
+                    }
+                }
+            })),
         };
 
         let mut term = Terminal::new(opts.cols, opts.rows, opts.scrollback, callbacks)?;
