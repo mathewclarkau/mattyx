@@ -675,7 +675,7 @@ impl Action {
             Action::OpenSessionManager => "Open the session manager overlay",
             Action::ShowHelp => "Show this key binding help",
             Action::ToggleZoom => "Zoom or unzoom the focused pane",
-            Action::Answer => "Inject answer bytes into the focused pane (Down, Up, Enter, 1-9, Ctrl-c)",
+            Action::Answer => "Open the non-blocking Answer dialog for the focused pane",
             Action::JumpNextAttention => "Jump to the next blocked, unread, or done agent",
             Action::OpenInbox => "Open the agent attention and notification inbox",
             Action::Paste => "Paste from system or internal clipboard into the focused pane",

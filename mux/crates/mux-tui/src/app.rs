@@ -435,7 +435,8 @@ pub struct App {
     stdout_lock: Arc<Mutex<()>>,
     pub pane_areas: Vec<PaneArea>,
     pub prefix_armed: bool,
-    pub answer_armed: bool,
+    /// Non-blocking foreground Answer dialog (`Ctrl-b a`).
+    pub answer: Option<crate::answer::AnswerState>,
     pub mouse_capture: bool,
     pub internal_clipboard: Option<String>,
     pub consumption_watch: Option<ConsumptionWatch>,
@@ -757,7 +758,7 @@ pub fn run(
         stdout_lock: stdout_lock.clone(),
         pane_areas: Vec::new(),
         prefix_armed: false,
-        answer_armed: false,
+        answer: None,
         mouse_capture: true,
         internal_clipboard: None,
         consumption_watch: None,
@@ -999,6 +1000,7 @@ impl App {
     fn browser_graphic_occluded(&self, rect: Rect) -> bool {
         self.menu.as_ref().is_some_and(|menu| rects_intersect(rect, menu.rect))
             || self.prompt.as_ref().is_some_and(|prompt| rects_intersect(rect, prompt.rect))
+            || self.answer.as_ref().is_some_and(|answer| rects_intersect(rect, answer.rect))
             || (self.inbox.is_some()
                 && crate::inbox::inbox_rect(self.screen)
                     .is_some_and(|inbox_rect| rects_intersect(rect, inbox_rect)))
@@ -1108,6 +1110,9 @@ impl App {
                 if self.omnibar.as_ref().is_some_and(|state| state.surface == id) {
                     self.omnibar = None;
                 }
+                if self.answer.as_ref().is_some_and(|state| state.surface == id) {
+                    self.answer = None;
+                }
                 if self.last_browser_hover.is_some_and(|(surface, _, _)| surface == id) {
                     self.last_browser_hover = None;
                 }
@@ -1131,6 +1136,9 @@ impl App {
                         }
                     }
                 }
+                if self.answer.as_ref().is_some_and(|state| state.surface == id) {
+                    self.refresh_open_answer();
+                }
                 if self.frame_only_browser_update(id) {
                     Ok(RenderAction::Graphics)
                 } else {
@@ -1142,6 +1150,9 @@ impl App {
                 crate::desktop_notify::send(&label, &title, &body);
                 self.refresh_unread_notifications();
                 self.refresh_open_inbox();
+                if self.answer.as_ref().is_some_and(|state| state.surface == surface) {
+                    self.refresh_open_answer();
+                }
                 Ok(RenderAction::Draw)
             }
             AppEvent::Mux(MuxEvent::Flash { workspace, surface }) => {
@@ -1157,12 +1168,15 @@ impl App {
             // An agent reported a new state; refresh the tree snapshot and,
             // when the finder/inbox overlays are open, rebuild their lists so
             // live agent states update in real time (AC4).
-            AppEvent::Mux(MuxEvent::AgentStateChanged { .. }) => {
+            AppEvent::Mux(MuxEvent::AgentStateChanged { surface, .. }) => {
                 self.tree = self.session.tree();
                 if let Some(finder) = self.finder.as_mut() {
                     finder.set_items(crate::finder::build_items(&self.tree));
                 }
                 self.refresh_open_inbox();
+                if self.answer.as_ref().is_some_and(|state| state.surface == surface) {
+                    self.refresh_open_answer();
+                }
                 Ok(RenderAction::Draw)
             }
             AppEvent::Mux(MuxEvent::ConfigReloadRequested) => {
@@ -1345,6 +1359,9 @@ impl App {
         if self.help.is_some() {
             return self.handle_help_key(key);
         }
+        if self.answer.is_some() {
+            return self.handle_answer_key(key);
+        }
         if self.inbox.is_some() {
             return self.handle_inbox_key(key);
         }
@@ -1359,32 +1376,6 @@ impl App {
         }
         if self.omnibar.is_some() {
             return self.handle_omnibar_key(key);
-        }
-        if self.answer_armed {
-            self.answer_armed = false;
-            let bytes: Option<&'static [u8]> = match key.code {
-                KeyCode::Down => Some(b"\x1b[B"),
-                KeyCode::Up => Some(b"\x1b[A"),
-                KeyCode::Enter => Some(b"\r"),
-                KeyCode::Esc => Some(b"\x1b"),
-                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => Some(b"\x03"),
-                KeyCode::Char('1') => Some(b"1"),
-                KeyCode::Char('2') => Some(b"2"),
-                KeyCode::Char('3') => Some(b"3"),
-                KeyCode::Char('4') => Some(b"4"),
-                KeyCode::Char('5') => Some(b"5"),
-                KeyCode::Char('6') => Some(b"6"),
-                KeyCode::Char('7') => Some(b"7"),
-                KeyCode::Char('8') => Some(b"8"),
-                KeyCode::Char('9') => Some(b"9"),
-                _ => None,
-            };
-            if let Some(b) = bytes {
-                self.write_answer_bytes(b);
-            } else {
-                self.forward_key(&key);
-            }
-            return Ok(RenderAction::Draw);
         }
         if let Some(action) = self.config.keys.modeless_action_for(&key) {
             return self.run_action(action);
@@ -1682,7 +1673,7 @@ impl App {
                 return Ok(RenderAction::Draw);
             }
             Action::Answer => {
-                self.answer_armed = true;
+                self.open_answer();
                 return Ok(RenderAction::Draw);
             }
             Action::JumpNextAttention => {
@@ -1734,6 +1725,126 @@ impl App {
         }
     }
 
+    fn surface_plain_text(&self, surface_id: SurfaceId) -> Option<String> {
+        let surface = self.session.surface(surface_id)?;
+        surface.with_terminal(|t| t.plain_text().ok()).flatten()
+    }
+
+    /// Open the non-blocking foreground Answer modal (`leader a`) for the
+    /// currently focused surface.
+    fn open_answer(&mut self) {
+        let Some(surface_id) = self.active_surface() else {
+            self.show_toast("No active pane to answer".to_string());
+            return;
+        };
+        let screen_text = self.surface_plain_text(surface_id);
+        let state = crate::answer::AnswerState::build(
+            surface_id,
+            &self.tree,
+            &self.unread_notifications,
+            screen_text.as_deref(),
+        );
+        self.answer = Some(state);
+    }
+
+    fn refresh_open_answer(&mut self) {
+        let Some(surface_id) = self.answer.as_ref().map(|a| a.surface) else {
+            return;
+        };
+        let screen_text = self.surface_plain_text(surface_id);
+        if let Some(answer) = self.answer.as_mut() {
+            answer.refresh(&self.tree, &self.unread_notifications, screen_text.as_deref());
+        }
+    }
+
+    fn submit_answer_choice(&mut self, surface_id: SurfaceId, pane_label: &str, bytes: &[u8]) {
+        self.answer = None;
+        self.write_answer_bytes_to(surface_id, bytes);
+        self.session.ack_notification(Some(surface_id), None);
+        self.refresh_unread_notifications();
+        self.refresh_open_inbox();
+        self.show_toast(format!("Sent answer to {}", crate::ui::truncate(pane_label, 34)));
+    }
+
+    fn handle_answer_key(&mut self, key: KeyEvent) -> anyhow::Result<RenderAction> {
+        let no_mod = key.modifiers == KeyModifiers::NONE;
+        if key.code == KeyCode::Esc || (key.code == KeyCode::Char('q') && no_mod) {
+            self.answer = None;
+            return Ok(RenderAction::Draw);
+        }
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            if let Some((sid, label)) =
+                self.answer.as_ref().map(|a| (a.surface, a.pane_label.clone()))
+            {
+                self.submit_answer_choice(sid, &label, b"\x03");
+            }
+            return Ok(RenderAction::Draw);
+        }
+        match key.code {
+            KeyCode::Up | KeyCode::BackTab => {
+                if let Some(answer) = self.answer.as_mut() {
+                    answer.move_cursor(-1);
+                }
+            }
+            KeyCode::Down | KeyCode::Tab => {
+                if let Some(answer) = self.answer.as_mut() {
+                    answer.move_cursor(1);
+                }
+            }
+            KeyCode::Char('k') if no_mod => {
+                if let Some(answer) = self.answer.as_mut() {
+                    answer.move_cursor(-1);
+                }
+            }
+            KeyCode::Char('j') if no_mod => {
+                if let Some(answer) = self.answer.as_mut() {
+                    answer.move_cursor(1);
+                }
+            }
+            KeyCode::Enter => {
+                let picked = self.answer.as_ref().and_then(|a| {
+                    a.selected().map(|c| (a.surface, a.pane_label.clone(), c.bytes.clone()))
+                });
+                if let Some((sid, label, bytes)) = picked {
+                    self.submit_answer_choice(sid, &label, &bytes);
+                } else {
+                    self.answer = None;
+                }
+            }
+            KeyCode::Char(ch) if no_mod || key.modifiers == KeyModifiers::SHIFT => {
+                let picked = self.answer.as_ref().and_then(|a| {
+                    a.choice_for_shortcut(ch)
+                        .map(|c| (a.surface, a.pane_label.clone(), c.bytes.clone()))
+                });
+                if let Some((sid, label, bytes)) = picked {
+                    self.submit_answer_choice(sid, &label, &bytes);
+                }
+            }
+            _ => {}
+        }
+        Ok(RenderAction::Draw)
+    }
+
+    fn handle_answer_click(&mut self, x: u16, y: u16) -> anyhow::Result<RenderAction> {
+        let Some(answer) = self.answer.as_ref() else {
+            return Ok(RenderAction::None);
+        };
+        if !answer.rect.contains(x, y) {
+            self.answer = None;
+            return Ok(RenderAction::Draw);
+        }
+        if let Some(idx) = answer.choice_at(x, y) {
+            if let Some(choice) = answer.choices.get(idx) {
+                let sid = answer.surface;
+                let label = answer.pane_label.clone();
+                let bytes = choice.bytes.clone();
+                self.submit_answer_choice(sid, &label, &bytes);
+                return Ok(RenderAction::Draw);
+            }
+        }
+        Ok(RenderAction::None)
+    }
+
     /// Open the Attention & Notification Inbox overlay (`leader N`), seeded
     /// from the live tree and unread durable notifications.
     fn open_inbox(&mut self) {
@@ -1757,7 +1868,7 @@ impl App {
                         let ws_id = ws.id;
                         let pane_id = pane.id;
                         self.prefix_armed = false;
-                        self.answer_armed = false;
+                        self.answer = None;
                         self.session.focus_pane(pane_id);
                         self.session.select_tab(Some(pane_id), Some(tab_index), None);
                         self.tree = self.session.tree();
@@ -2558,7 +2669,7 @@ impl App {
 
     pub fn select_workspace(&mut self, index: Option<usize>, delta: Option<isize>) {
         self.prefix_armed = false;
-        self.answer_armed = false;
+        self.answer = None;
         self.session.select_workspace(index, delta);
         self.tree = self.session.tree();
         if let Some(ws) = self.tree.active_workspace() {
@@ -2593,13 +2704,15 @@ impl App {
     }
 
     pub fn write_answer_bytes(&mut self, bytes: &[u8]) {
-        let Some(surface) = self.active_surface_handle() else { return };
-        let surface_id = self.active_surface();
+        let Some(surface_id) = self.active_surface() else { return };
+        self.write_answer_bytes_to(surface_id, bytes);
+    }
+
+    pub fn write_answer_bytes_to(&mut self, surface_id: SurfaceId, bytes: &[u8]) {
+        let Some(surface) = self.session.surface(surface_id) else { return };
         let _ = surface.scroll_to_bottom();
         surface.write_bytes(bytes);
-        if let Some(id) = surface_id {
-            self.arm_consumption_watch(id);
-        }
+        self.arm_consumption_watch(surface_id);
     }
 
     fn forward_key(&mut self, key: &KeyEvent) {
@@ -2963,6 +3076,9 @@ impl App {
         }
         let hoverable = |pos: Option<(u16, u16)>| {
             pos.and_then(|(px, py)| {
+                if let Some(answer) = self.answer.as_ref() {
+                    return answer.choice_at(px, py).map(|idx| format!("answer:{idx}"));
+                }
                 self.hit_at(px, py)
                     .filter(|hit| {
                         matches!(
@@ -3022,10 +3138,15 @@ impl App {
             return self.handle_prompt_click(x, y);
         }
 
-        // The help overlay sits above the inbox and finder and captures every click.
+        // The help overlay sits above the answer/inbox/finder overlays and captures every click.
         if self.help.is_some() {
             self.selection = None;
             return self.handle_help_click(x, y);
+        }
+
+        if self.answer.is_some() {
+            self.selection = None;
+            return self.handle_answer_click(x, y);
         }
 
         if self.inbox.is_some() {
@@ -3731,6 +3852,15 @@ impl App {
                     help.scroll_by(if down { 3 } else { -3 }, rows);
                 }
                 return Ok(RenderAction::Draw);
+            }
+            return Ok(RenderAction::None);
+        }
+        if self.answer.is_some() {
+            if let Some(answer) = self.answer.as_mut() {
+                if answer.rect.contains(x, y) {
+                    answer.move_cursor(if down { 1 } else { -1 });
+                    return Ok(RenderAction::Draw);
+                }
             }
             return Ok(RenderAction::None);
         }

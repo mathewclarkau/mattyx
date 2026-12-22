@@ -11,6 +11,7 @@
 
 mod agents;
 mod aider_hook;
+mod answer;
 mod antigravity_hook;
 mod app;
 mod browser_input;

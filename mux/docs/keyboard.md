@@ -196,6 +196,14 @@ notifications → `done`. Jumping switches focus to the target surface, flashes
 its workspace rail and pane border, and displays a toast (hinting `Ctrl-b a`
 when the agent is blocked).
 
+Press `Ctrl-b a` on any pane to open the non-blocking **Answer** foreground
+dialog displaying the extracted prompt/question and selectable answer choices
+(numbered menus such as Claude Code / Codex prompts, yes/no approvals, or
+standard quick replies). Select with `Up`/`Down` or `j`/`k` + `Enter`, click a
+row, or press a quick-send shortcut (`1`-`9`, `y`, `n`, `Ctrl-c`); `Esc`/`q` or
+clicking outside dismisses without sending anything and never blocks other
+panes or sessions.
+
 Press `Ctrl-b N` (or click the compact status-bar fleet badge such as `2W 1B`)
 to open the Attention & Notification Inbox overlay, listing blocked agents
 followed by unread durable notifications (newest first).

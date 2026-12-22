@@ -117,6 +117,8 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
         overlay::draw_prompt(app, frame);
     } else if app.help.is_some() {
         crate::help::draw(app, frame);
+    } else if app.answer.is_some() {
+        crate::answer::draw(app, frame);
     } else if app.inbox.is_some() {
         crate::inbox::draw(app, frame);
     } else if app.finder.is_some() {
@@ -186,7 +188,7 @@ fn draw_status_bar(app: &mut App, frame: &mut Frame) {
     // rendering, to the left of the badge. A compact fleet badge (`2W 1B`) is
     // placed to the left of the right-hand indicator/label whenever agents are
     // active/blocked/notifying and horizontal room allows.
-    let mouse_off_w = if app.mouse_capture || app.prefix_armed || app.answer_armed {
+    let mouse_off_w = if app.mouse_capture || app.prefix_armed || app.answer.is_some() {
         0
     } else {
         MOUSE_OFF_INDICATOR.chars().count() as u16
@@ -231,8 +233,8 @@ fn draw_status_bar(app: &mut App, frame: &mut Frame) {
             Style::default().bg(Color::Yellow).fg(Color::Black),
         );
         indicator.len() as u16
-    } else if app.answer_armed {
-        let indicator = " answer: [↑/↓/Enter/Esc/1-9/C-c] ";
+    } else if app.answer.is_some() {
+        let indicator = " ANSWER (Esc close) ";
         let ix = area.width.saturating_sub(indicator.len() as u16);
         frame.buffer_mut().set_stringn(
             ix,
