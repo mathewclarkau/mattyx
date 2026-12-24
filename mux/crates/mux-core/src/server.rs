@@ -379,6 +379,9 @@ pub fn is_session_socket_live(socket_path: &Path) -> bool {
 pub fn client_socket_path(session: &str) -> PathBuf {
     let canonical = default_socket_path(session);
     let canonical_live = is_session_socket_live(&canonical);
+    if canonical_live {
+        return canonical;
+    }
     let legacy = platform::legacy_runtime_dir().join(format!("{session}.sock"));
     let legacy_live = is_session_socket_live(&legacy);
     platform::pick_runtime_socket(canonical, legacy, canonical_live, legacy_live)
@@ -1515,14 +1518,23 @@ fn handle_connection(mux: Arc<Mux>, stream: Box<dyn transport::Stream>) {
                     },
                 }
             }
-            Err(e) => Response {
-                id: None,
-                ok: false,
-                data: None,
-                error: Some(format!("bad request: {e}")),
-                code: None,
-                zoomed: None,
-            },
+            Err(e) => {
+                // Preserve the caller's request `id` when the outer JSON object
+                // carried one (e.g. an unknown command or schema drift), so
+                // multiplexing clients route the error immediately instead of
+                // timing out waiting for a matching id.
+                let id = serde_json::from_str::<Value>(&line)
+                    .ok()
+                    .and_then(|v| v.get("id").cloned());
+                Response {
+                    id,
+                    ok: false,
+                    data: None,
+                    error: Some(format!("bad request: {e}")),
+                    code: None,
+                    zoomed: None,
+                }
+            }
         };
         let Ok(value) = serde_json::to_value(&response) else { break };
         if writer.send(&value).is_err() {

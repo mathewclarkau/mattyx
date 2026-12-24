@@ -696,8 +696,13 @@ pub fn run(
         }
     })?;
 
-    // Crossterm input → app channel.
+    // Crossterm raw mode + terminal probes BEFORE EnterAlternateScreen so the
+    // screen does not sit blank during startup queries, and before the input
+    // reader starts so DA / window-size replies are not consumed as key input.
     enable_raw_mode()?;
+    let cell_pixels = crate::ui::graphics::detect_cell_pixels(true);
+    session.set_cell_pixel_size(cell_pixels.0, cell_pixels.1);
+    let graphics_supported = crate::ui::graphics::probe_kitty_graphics();
     if let Err(e) = (|| -> anyhow::Result<()> {
         let _guard = stdout_lock.lock().unwrap();
         let mut stdout = std::io::stdout();
@@ -710,10 +715,6 @@ pub fn run(
         let _ = restore_terminal(Some(&stdout_lock));
         return Err(e);
     }
-
-    let cell_pixels = crate::ui::graphics::detect_cell_pixels(true);
-    session.set_cell_pixel_size(cell_pixels.0, cell_pixels.1);
-    let graphics_supported = crate::ui::graphics::probe_kitty_graphics();
 
     // Crossterm input → app channel. Start this after startup terminal
     // probes so DA / window-size responses are not consumed as key input.
@@ -1061,13 +1062,21 @@ impl App {
             if content.width == 0 || content.height == 0 {
                 continue;
             }
-            // Size every tab in the pane, so switching tabs doesn't
-            // trigger a resize flash. Passing the size means remote
-            // mirrors attach at final geometry (replay is taken after the
-            // server-side resize, so no post-attach reflow artifacts).
+            // Attach and size the visible active tab immediately (at final
+            // geometry, so remote mirrors only replay once). For hidden tabs
+            // in the same pane, resize already-attached mirrors (and local
+            // surfaces) without eagerly attaching unvisited remote tabs before
+            // the first frame — switching to a hidden tab attaches it on
+            // demand at final geometry.
             let size = Some((content.width, content.height));
+            if let Some(surface) = self.session.surface_sized(surface_id, size) {
+                surface.resize(content.width, content.height);
+            }
             for tab in &pane.tabs {
-                if let Some(surface) = self.session.surface_sized(tab.surface, size) {
+                if tab.surface == surface_id {
+                    continue;
+                }
+                if let Some(surface) = self.session.existing_surface(tab.surface) {
                     surface.resize(content.width, content.height);
                 }
             }

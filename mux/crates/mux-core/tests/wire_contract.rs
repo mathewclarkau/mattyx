@@ -1737,3 +1737,12 @@ fn osc52_clipboard_store_emits_event_on_subscribe_stream() {
     assert_eq!(event["surface"], json!(server.surface));
     assert_eq!(event["text"], json!("hello"));
 }
+
+#[test]
+fn unknown_command_echoes_request_id_in_error_envelope() {
+    let server = mux_with_command("wire-unknown-cmd", vec!["/bin/cat".to_string()]);
+    let resp = rpc(&server.sock, json!({"id": 777, "cmd": "definitely-not-a-real-command"}));
+    assert_eq!(resp["id"], json!(777), "deserialization error must echo caller id: {resp}");
+    assert_eq!(resp["ok"], json!(false));
+    assert!(resp["error"].as_str().unwrap_or("").contains("bad request"));
+}

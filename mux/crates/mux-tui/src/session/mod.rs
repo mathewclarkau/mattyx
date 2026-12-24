@@ -134,6 +134,19 @@ impl Session {
         self.surface_sized(id, None)
     }
 
+    /// Return a handle only when `id` is already locally available (always
+    /// `Some` for an existing local surface; only already-attached mirrors
+    /// for a remote session, so layout passes do not eagerly attach hidden
+    /// background tabs before the first frame).
+    pub fn existing_surface(&self, id: SurfaceId) -> Option<SurfaceHandle> {
+        match self {
+            Session::Local(mux) => mux.surface(id).map(SurfaceHandle::Local),
+            Session::Remote(remote) => remote
+                .existing_surface(id)
+                .map(|surface| SurfaceHandle::Remote(surface, remote.clone())),
+        }
+    }
+
     /// Like [`Session::surface`], but passes the render size for remote
     /// mirrors created on first use (the server surface is resized before
     /// the attach replay, so the replay arrives at final geometry).
