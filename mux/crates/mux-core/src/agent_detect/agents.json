@@ -32,6 +32,11 @@
     { "name": "gemini",   "kind": "process", "pattern": "gemini",       "confidence": "high" },
     { "name": "gemini",   "kind": "screen",  "pattern": "Gemini CLI",   "confidence": "medium" },
     { "name": "cline",    "kind": "process", "pattern": "cline",        "confidence": "high" },
-    { "name": "cline",    "kind": "screen",  "pattern": "cline> ",      "confidence": "medium" }
+    { "name": "cline",    "kind": "screen",  "pattern": "cline> ",      "confidence": "medium" },
+    { "name": "antigravity", "kind": "process", "pattern": "agy",             "confidence": "high" },
+    { "name": "antigravity", "kind": "process", "pattern": "antigravity",     "confidence": "high" },
+    { "name": "antigravity", "kind": "screen",  "pattern": "Antigravity CLI", "confidence": "medium" },
+    { "name": "hermes",      "kind": "process", "pattern": "hermes",          "confidence": "high" },
+    { "name": "hermes",      "kind": "screen",  "pattern": "☤ ",              "confidence": "medium" }
   ]
 }

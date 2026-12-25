@@ -495,6 +495,24 @@ impl Session {
             }
         }
     }
+
+    /// Clear a finished `Done` agent state back to `Idle` once the operator
+    /// interacts with the pane (e.g. starts typing the next prompt).
+    pub fn clear_done_state(&self, surface: SurfaceId) {
+        match self {
+            Session::Local(mux) => {
+                let _ = mux.report_agent(
+                    surface,
+                    mux_core::AgentState::Idle,
+                    mux_core::AgentStateSource::Socket,
+                    None,
+                    None,
+                    None,
+                );
+            }
+            Session::Remote(remote) => remote.clear_done_state(surface),
+        }
+    }
 }
 
 impl SurfaceHandle {

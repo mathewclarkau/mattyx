@@ -23,13 +23,15 @@ use crate::session::tree::{PaneView, TabView};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PaneAttention {
     None,
+    Done,
     Unread,
     Blocked,
     Flashing,
 }
 
 /// Border style for a pane box: flashing pulses white, blocked gets red,
-/// unread attention gets amber, active gets the accent color, idle stays dim.
+/// unread attention gets amber, done gets light blue, active gets the accent
+/// color, idle stays dim.
 fn border_style(theme: &Theme, focused: bool, attention: PaneAttention) -> Style {
     match attention {
         PaneAttention::Flashing => Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
@@ -39,6 +41,10 @@ fn border_style(theme: &Theme, focused: bool, attention: PaneAttention) -> Style
         }
         PaneAttention::Unread => {
             let s = Style::default().fg(Color::Yellow);
+            if focused { s.add_modifier(Modifier::BOLD) } else { s }
+        }
+        PaneAttention::Done => {
+            let s = Style::default().fg(Color::LightBlue);
             if focused { s.add_modifier(Modifier::BOLD) } else { s }
         }
         PaneAttention::None => {
@@ -65,6 +71,9 @@ fn pane_attention_for(
     }
     if pane.tabs.iter().any(|tab| unread_surfaces.contains(&tab.surface)) {
         return PaneAttention::Unread;
+    }
+    if pane.tabs.iter().any(|tab| tab.agent_state == Some(AgentState::Done)) {
+        return PaneAttention::Done;
     }
     PaneAttention::None
 }
@@ -787,6 +796,10 @@ mod tests {
             Some(Color::Yellow)
         );
         assert_eq!(
+            border_style(&theme, false, PaneAttention::Done).fg,
+            Some(Color::LightBlue)
+        );
+        assert_eq!(
             border_style(&theme, true, PaneAttention::None).fg,
             Some(theme.border_active)
         );
@@ -832,7 +845,7 @@ mod tests {
 
         let pane_unread_only = PaneView {
             tabs: vec![make_tab(10, Some(AgentState::Working))],
-            ..pane
+            ..pane.clone()
         };
         assert_eq!(
             pane_attention_for(Some(&pane_unread_only), &unread, false),
@@ -841,6 +854,15 @@ mod tests {
         assert_eq!(
             pane_attention_for(Some(&pane_unread_only), &HashSet::new(), false),
             PaneAttention::None
+        );
+
+        let pane_done_only = PaneView {
+            tabs: vec![make_tab(12, Some(AgentState::Done))],
+            ..pane
+        };
+        assert_eq!(
+            pane_attention_for(Some(&pane_done_only), &HashSet::new(), false),
+            PaneAttention::Done
         );
     }
 

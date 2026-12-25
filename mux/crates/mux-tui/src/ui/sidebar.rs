@@ -104,6 +104,46 @@ fn rail_color(workspace_color: Option<Color>, active: bool, theme_rail: Color) -
     workspace_color.or(if active { Some(theme_rail) } else { None })
 }
 
+/// Attention tint for a workspace's sidebar rail when no explicit user
+/// `workspace_color` is configured: red for blocked, light blue for done,
+/// yellow for unread notifications.
+fn attention_rail_color(
+    summary: Option<WorkspaceAgentSummary>,
+    has_unread: bool,
+) -> Option<Color> {
+    if summary.is_some_and(|s| s.state == AgentState::Blocked) {
+        Some(Color::Red)
+    } else if has_unread {
+        Some(Color::Yellow)
+    } else if summary.is_some_and(|s| s.state == AgentState::Done) {
+        Some(Color::LightBlue)
+    } else {
+        None
+    }
+}
+
+/// Final sidebar rail color: manual flash > explicit workspace color >
+/// workspace attention tint (blocked/unread/done) > active theme rail.
+fn effective_rail_color(
+    workspace_color: Option<Color>,
+    active: bool,
+    theme_rail: Color,
+    flashing: bool,
+    summary: Option<WorkspaceAgentSummary>,
+    has_unread: bool,
+) -> Option<Color> {
+    if flashing {
+        return Some(FLASH_COLOR);
+    }
+    if let Some(color) = workspace_color {
+        return Some(color);
+    }
+    if let Some(color) = attention_rail_color(summary, has_unread) {
+        return Some(color);
+    }
+    rail_color(None, active, theme_rail)
+}
+
 fn active_row_background(workspace_color: Option<Color>, theme_background: Color) -> Color {
     workspace_color.unwrap_or(theme_background)
 }
@@ -189,8 +229,10 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
                 buf[(x, y + 1)].set_style(active_style);
             }
         }
+        let summary = workspace_agent_summary(ws);
+        let has_unread = workspace_has_unread(ws, &unread_surfaces);
         let rail_pulse =
-            if flashing { Some(FLASH_COLOR) } else { rail_color(ws.color, active, rail) };
+            effective_rail_color(ws.color, active, rail, flashing, summary, has_unread);
         if let Some(color) = rail_pulse {
             let rail_style = (if active { active_style } else { base }).fg(color);
             buf[(0, y)].set_symbol("▎").set_style(rail_style);
@@ -229,8 +271,6 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
         let badge_w = badge.chars().count();
         let screen_count = ws.screens.len();
         let sub_style = if active { active_style.add_modifier(Modifier::DIM) } else { dim };
-        let summary = workspace_agent_summary(ws);
-        let has_unread = workspace_has_unread(ws, &unread_surfaces);
         let mut sub_x: u16 = 2;
         if let Some(summary) = summary {
             // Issue #140 AC6: heuristic-grade state renders hollow (○) while
@@ -343,13 +383,49 @@ mod tests {
     #[test]
     fn agent_glyph_color_matches_issue_75_mapping() {
         // Issue #75 AC7: green=idle, amber(=yellow)=working, red=blocked,
-        // blue=done, gray=unknown. (Idle was gray and Done green before;
-        // the Herdr-parity mapping swaps them.)
+        // light-blue=done (readable on dark terminal backgrounds), gray=unknown.
         assert_eq!(agent_glyph_color(AgentState::Idle), Color::Green);
         assert_eq!(agent_glyph_color(AgentState::Working), Color::Yellow);
         assert_eq!(agent_glyph_color(AgentState::Blocked), Color::Red);
-        assert_eq!(agent_glyph_color(AgentState::Done), Color::Blue);
+        assert_eq!(agent_glyph_color(AgentState::Done), Color::LightBlue);
         assert_eq!(agent_glyph_color(AgentState::Unknown), Color::Indexed(242));
+    }
+
+    #[test]
+    fn effective_rail_color_surfaces_attention_when_no_workspace_color_is_set() {
+        let done = Some(WorkspaceAgentSummary {
+            state: AgentState::Done,
+            heuristic_only: false,
+            blocked_count: 0,
+        });
+        let blocked = Some(WorkspaceAgentSummary {
+            state: AgentState::Blocked,
+            heuristic_only: false,
+            blocked_count: 1,
+        });
+        // Explicit user workspace color always wins over attention tint.
+        assert_eq!(
+            effective_rail_color(Some(Color::Green), false, THEME_RAIL, false, done, false),
+            Some(Color::Green)
+        );
+        // Without a user workspace color, Done / Unread / Blocked show on the rail.
+        assert_eq!(
+            effective_rail_color(None, false, THEME_RAIL, false, done, false),
+            Some(Color::LightBlue)
+        );
+        assert_eq!(
+            effective_rail_color(None, false, THEME_RAIL, false, None, true),
+            Some(Color::Yellow)
+        );
+        assert_eq!(
+            effective_rail_color(None, false, THEME_RAIL, false, blocked, false),
+            Some(Color::Red)
+        );
+        // Flash overrides everything.
+        assert_eq!(
+            effective_rail_color(Some(Color::Green), false, THEME_RAIL, true, blocked, false),
+            Some(FLASH_COLOR)
+        );
     }
 
     fn tab(

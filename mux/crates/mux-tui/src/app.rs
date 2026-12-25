@@ -2766,7 +2766,31 @@ impl App {
             surface.write_bytes(&self.encode_buf);
             if let Some(id) = self.active_surface() {
                 self.arm_consumption_watch(id);
+                self.clear_done_state_if_needed(id);
             }
+        }
+    }
+
+    fn clear_done_state_if_needed(&mut self, surface_id: SurfaceId) {
+        let mut was_done = false;
+        'outer: for ws in &mut self.tree.workspaces {
+            for screen in &mut ws.screens {
+                for pane in &mut screen.panes {
+                    for tab in &mut pane.tabs {
+                        if tab.surface == surface_id {
+                            if tab.agent_state == Some(mux_core::AgentState::Done) {
+                                tab.agent_state = Some(mux_core::AgentState::Idle);
+                                tab.agent_source = Some(mux_core::AgentStateSource::Socket);
+                                was_done = true;
+                            }
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+        }
+        if was_done {
+            self.session.clear_done_state(surface_id);
         }
     }
 

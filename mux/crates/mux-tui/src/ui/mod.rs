@@ -23,13 +23,13 @@ use crate::session::{NotificationItem, TreeView};
 pub(crate) use scrollbar::thumb_geometry;
 
 /// Color for an agent-state indicator dot, per issue #75's Herdr-parity
-/// mapping: green=idle, amber=working, red=blocked, blue=done, gray=unknown.
+/// mapping: green=idle, amber=working, red=blocked, light-blue=done, gray=unknown.
 pub(crate) fn agent_glyph_color(state: AgentState) -> Color {
     match state {
         AgentState::Idle => Color::Green,
         AgentState::Working => Color::Yellow,
         AgentState::Blocked => Color::Red,
-        AgentState::Done => Color::Blue,
+        AgentState::Done => Color::LightBlue,
         AgentState::Unknown => Color::Indexed(242),
     }
 }
@@ -86,7 +86,7 @@ pub(crate) fn fleet_badge_segments(summary: FleetSummary) -> Vec<(String, Color,
         parts.push((format!("{}B", summary.blocked), Color::Red, true));
     }
     if summary.done > 0 {
-        parts.push((format!("{}D", summary.done), Color::Blue, false));
+        parts.push((format!("{}D", summary.done), Color::LightBlue, false));
     }
     if summary.unread > 0 {
         parts.push((format!("{}N", summary.unread), Color::LightCyan, false));

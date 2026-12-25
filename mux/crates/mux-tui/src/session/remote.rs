@@ -710,6 +710,15 @@ impl RemoteSession {
             "notification_id": notification_id,
         }));
     }
+
+    pub fn clear_done_state(&self, surface: SurfaceId) {
+        let _ = self.request(json!({
+            "cmd": "report-agent",
+            "surface": surface,
+            "state": "idle",
+            "source": "socket",
+        }));
+    }
 }
 
 impl Drop for RemoteSession {
