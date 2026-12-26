@@ -483,6 +483,16 @@ pub struct App {
     /// started. Checked (and lazily expired) in the sidebar render and
     /// the event-loop poll timeout so the pulse disappears on its own.
     pub(crate) flashing: HashMap<WorkspaceId, Instant>,
+    /// Identity of the last drawn workspace/screen/zoom/pane layout. When this
+    /// changes (workspace switch, screen switch, tab switch, zoom, or split
+    /// change), `draw_terminal` issues `terminal.clear()` inside a synchronized
+    /// frame so Ratatui repaints all borders and cells with zero stale artifacts.
+    last_view_key: Option<(
+        WorkspaceId,
+        mux_core::ScreenId,
+        Option<PaneId>,
+        Vec<(PaneId, SurfaceId, Rect)>,
+    )>,
     /// Panes with an active border flash pulse (triggered by attention
     /// jumps or manual flashes), expired alongside `flashing`.
     pub(crate) flashing_panes: HashMap<PaneId, Instant>,
@@ -785,6 +795,7 @@ pub fn run(
         shake_frames: 0,
         flashing: HashMap::new(),
         flashing_panes: HashMap::new(),
+        last_view_key: None,
         unread_notifications: Vec::new(),
         selection: None,
         status_message: initial_status,
@@ -931,14 +942,40 @@ impl App {
         Ok(())
     }
 
+    fn current_view_key(
+        &self,
+    ) -> Option<(WorkspaceId, mux_core::ScreenId, Option<PaneId>, Vec<(PaneId, SurfaceId, Rect)>)>
+    {
+        let ws = self.tree.active_workspace()?;
+        let screen = ws.active_screen_ref()?;
+        let panes = self.pane_areas.iter().map(|a| (a.pane, a.surface, a.rect)).collect();
+        Some((ws.id, screen.id, screen.zoomed, panes))
+    }
+
     fn draw_terminal(
         &mut self,
         terminal: &mut RatatuiTerminal<CrosstermBackend<std::io::Stdout>>,
     ) -> anyhow::Result<()> {
+        let view_key = self.current_view_key();
+        let view_changed = self.last_view_key.is_some() && self.last_view_key != view_key;
+        self.last_view_key = view_key;
+
         let lock = self.stdout_lock.clone();
         let _guard = lock.lock().unwrap();
-        terminal.draw(|f| crate::ui::draw(self, f))?;
-        Ok(())
+        // Bracket frames with DEC Synchronized Output (mode 2026) so full-clear
+        // transitions and border redraws commit atomically without flicker
+        // (terminals without mode 2026 ignore the sequence harmlessly).
+        let _ = std::io::stdout().write_all(b"\x1b[?2026h");
+        let result = (|| -> anyhow::Result<()> {
+            if view_changed {
+                terminal.clear()?;
+            }
+            terminal.draw(|f| crate::ui::draw(self, f))?;
+            Ok(())
+        })();
+        let _ = std::io::stdout().write_all(b"\x1b[?2026l");
+        let _ = std::io::stdout().flush();
+        result
     }
 
     fn frame_only_browser_update(&self, id: SurfaceId) -> bool {

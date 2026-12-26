@@ -11,8 +11,10 @@ use std::time::Instant;
 
 use mux_vt::{Cell as VtCell, ColorSpec, RenderState, Rgb};
 use mux_core::{AgentState, BrowserStatus, PaneId, Rect, SurfaceId, SurfaceKind};
+use ratatui::buffer::CellDiffOption;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::Frame;
+use unicode_width::UnicodeWidthStr;
 
 use super::{agent_glyph_color, agent_state_glyph, thumb_geometry, truncate};
 use crate::app::{flash_active, App, Hit, PaneArea, PaneEdge, Selection};
@@ -101,7 +103,7 @@ fn format_tab_chip(label: &str, min_w: usize, dot: Option<&str>) -> (String, Opt
         Some(glyph) => format!(" {glyph} {} ", truncate(label, 14)),
         None => format!(" {} ", truncate(label, 16)),
     };
-    let short = min_w.saturating_sub(inner.chars().count());
+    let short = min_w.saturating_sub(UnicodeWidthStr::width(inner.as_str()));
     let left_pad = short / 2;
     let right_pad = short - left_pad;
     let text = format!("{}{}{}", " ".repeat(left_pad), inner, " ".repeat(right_pad));
@@ -285,7 +287,8 @@ fn draw_tab_bar(
         .iter()
         .map(|(t, dot)| format_tab_chip(t, min_w, dot.map(|(glyph, _, _)| glyph)))
         .collect();
-    let widths: Vec<u16> = chips.iter().map(|(l, _)| l.chars().count() as u16).collect();
+    let widths: Vec<u16> =
+        chips.iter().map(|(l, _)| UnicodeWidthStr::width(l.as_str()) as u16).collect();
     let inner_w = bar.width.saturating_sub(2); // between the corners
     let plus_w: u16 = 3; // " + "
     let arrow_w: u16 = 1;
@@ -425,20 +428,20 @@ fn draw_content(
             return;
         }
         let y = rect.y + row as u16;
-        for (col, cell) in cells.iter().enumerate() {
-            if col >= max_cols {
-                break;
-            }
-            let x = rect.x + col as u16;
-            let selected = selection
-                .is_some_and(|s| s.contains_viewport(col as u16, row as u16, selection_offset));
-            apply_cell(&mut buf[(x, y)], cell, &colors, selected.then_some(&theme));
-        }
-        // Pane narrower than the rect (during resize races): blank the rest.
-        for col in cells.len()..max_cols {
-            let x = rect.x + col as u16;
-            buf[(x, y)].set_symbol(" ").set_style(Style::default());
-        }
+        render_vt_row(
+            buf,
+            rect.x,
+            y,
+            max_cols,
+            cells,
+            &colors,
+            |col| {
+                selection.is_some_and(|s| {
+                    s.contains_viewport(col as u16, row as u16, selection_offset)
+                })
+            },
+            &theme,
+        );
     })
     .ok()?;
 
@@ -448,7 +451,10 @@ fn draw_content(
         let y = rect.y + row as u16;
         for col in 0..max_cols {
             let x = rect.x + col as u16;
-            buf[(x, y)].set_symbol(" ").set_style(Style::default());
+            buf[(x, y)]
+                .set_symbol(" ")
+                .set_style(Style::default())
+                .set_diff_option(CellDiffOption::None);
         }
     }
 
@@ -676,18 +682,75 @@ const BASIC_PALETTE_COLORS: [Color; 16] = [
     Color::White,        // 15: 97/107
 ];
 
-fn apply_cell(
-    target: &mut ratatui::buffer::Cell,
-    cell: &VtCell,
+/// Paint one VT snapshot row into Ratatui's buffer inside `[start_x, start_x + max_cols)`.
+///
+/// Guarantees that:
+/// - A 2-column wide glyph at `col + 1 >= max_cols` is clipped to a styled blank
+///   so it can never spill onto the pane's right border `│` or scrollbar.
+/// - The trailing continuation column of a 2-column glyph is marked `skip = true`
+///   so Ratatui's diff renderer never overwrites its right half or desyncs the
+///   host terminal cursor.
+/// - Any trailing columns beyond `cells.len()` are explicitly blanked with
+///   `skip = false`.
+#[allow(clippy::too_many_arguments)]
+fn render_vt_row(
+    buf: &mut ratatui::buffer::Buffer,
+    start_x: u16,
+    y: u16,
+    max_cols: usize,
+    cells: &[VtCell],
     colors: &PaletteResolver,
-    selected: Option<&Theme>,
+    is_selected: impl Fn(usize) -> bool,
+    theme: &Theme,
 ) {
-    if cell.text.is_empty() {
-        target.set_symbol(" ");
-    } else {
-        target.set_symbol(&cell.text);
+    let mut col = 0usize;
+    while col < max_cols {
+        let x = start_x + col as u16;
+        let Some(cell) = cells.get(col) else {
+            buf[(x, y)]
+                .set_symbol(" ")
+                .set_style(Style::default())
+                .set_diff_option(CellDiffOption::None);
+            col += 1;
+            continue;
+        };
+        let sel = is_selected(col).then_some(theme);
+        if cell.wide_spacer {
+            // Orphaned continuation spacer: draw a clean blank so no stale glyph lingers.
+            apply_blank_cell(&mut buf[(x, y)], cell, colors, sel);
+            col += 1;
+            continue;
+        }
+        let text_width = UnicodeWidthStr::width(cell.text.as_str());
+        let is_wide = cell.wide || text_width > 1;
+        if is_wide {
+            if col + 1 >= max_cols || text_width > 2 {
+                // Clip at right pane boundary (or abnormal >2-col cluster) so
+                // the pane's right border `│` is never touched.
+                apply_blank_cell(&mut buf[(x, y)], cell, colors, sel);
+                col += 1;
+                continue;
+            }
+            apply_cell(&mut buf[(x, y)], cell, colors, sel);
+            buf[(x, y)].set_diff_option(CellDiffOption::None);
+            let next_x = start_x + (col + 1) as u16;
+            if let Some(spacer) = cells.get(col + 1) {
+                let next_sel = is_selected(col + 1).then_some(theme);
+                apply_blank_cell(&mut buf[(next_x, y)], spacer, colors, next_sel);
+            } else {
+                buf[(next_x, y)].set_symbol(" ").set_style(Style::default());
+            }
+            buf[(next_x, y)].set_diff_option(CellDiffOption::Skip);
+            col += 2;
+            continue;
+        }
+        apply_cell(&mut buf[(x, y)], cell, colors, sel);
+        buf[(x, y)].set_diff_option(CellDiffOption::None);
+        col += 1;
     }
+}
 
+fn cell_style(cell: &VtCell, colors: &PaletteResolver, selected: Option<&Theme>) -> Style {
     let mut style = Style::default();
     style = style.fg(colors.resolve(cell.fg));
     style = style.bg(colors.resolve(cell.bg));
@@ -727,7 +790,32 @@ fn apply_cell(
         }
         style = style.remove_modifier(Modifier::REVERSED);
     }
-    target.set_style(style);
+    style
+}
+
+fn apply_blank_cell(
+    target: &mut ratatui::buffer::Cell,
+    cell: &VtCell,
+    colors: &PaletteResolver,
+    selected: Option<&Theme>,
+) {
+    target.set_symbol(" ");
+    target.set_style(cell_style(cell, colors, selected));
+    target.set_diff_option(CellDiffOption::None);
+}
+
+fn apply_cell(
+    target: &mut ratatui::buffer::Cell,
+    cell: &VtCell,
+    colors: &PaletteResolver,
+    selected: Option<&Theme>,
+) {
+    if cell.text.is_empty() {
+        target.set_symbol(" ");
+    } else {
+        target.set_symbol(&cell.text);
+    }
+    target.set_style(cell_style(cell, colors, selected));
 }
 
 #[cfg(test)]
@@ -880,5 +968,39 @@ mod tests {
         let (plain, no_offset) = format_tab_chip("1", 7, None);
         assert_eq!(plain, "   1   ");
         assert_eq!(no_offset, None);
+    }
+
+    #[test]
+    fn render_vt_row_marks_wide_spacer_skipped_and_clips_right_edge() {
+        let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 6, 1));
+        // Paint a right border at x = 5 to confirm content in x = 1..5 never touches it.
+        buf[(5, 0)].set_symbol("│");
+        let rs = RenderState::new().unwrap();
+        let colors = PaletteResolver::from_render_state(&rs);
+        let theme = Theme::default();
+
+        let cells = vec![
+            VtCell { text: "中".into(), wide: true, ..Default::default() },
+            VtCell { text: String::new(), wide_spacer: true, ..Default::default() },
+            VtCell { text: "a".into(), ..Default::default() },
+            // Wide char landing at the last content column (col 3 of max_cols=4):
+            // must be clipped to space so it cannot overwrite the border at x=5.
+            VtCell { text: "🚀".into(), wide: true, ..Default::default() },
+        ];
+
+        render_vt_row(&mut buf, 1, 0, 4, &cells, &colors, |_| false, &theme);
+
+        assert_eq!(buf[(1, 0)].symbol(), "中");
+        assert_eq!(buf[(1, 0)].diff_option, CellDiffOption::None);
+        assert_eq!(
+            buf[(2, 0)].diff_option,
+            CellDiffOption::Skip,
+            "wide-char trailing column must be marked CellDiffOption::Skip"
+        );
+        assert_eq!(buf[(3, 0)].symbol(), "a");
+        assert_eq!(buf[(3, 0)].diff_option, CellDiffOption::None);
+        assert_eq!(buf[(4, 0)].symbol(), " ", "right-edge wide char must clip to space");
+        assert_eq!(buf[(4, 0)].diff_option, CellDiffOption::None);
+        assert_eq!(buf[(5, 0)].symbol(), "│", "right pane border must remain untouched");
     }
 }

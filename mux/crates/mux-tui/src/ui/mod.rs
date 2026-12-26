@@ -16,6 +16,7 @@ use mux_core::{AgentState, AgentStateSource, Rect};
 use ratatui::layout::Position;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::Frame;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{App, Hit};
 use crate::session::{NotificationItem, TreeView};
@@ -313,14 +314,33 @@ fn draw_status_bar(app: &mut App, frame: &mut Frame) {
     }
 }
 
+/// Truncate `s` to at most `max` terminal display columns, stripping C0/C1/DEL
+/// control characters and width-inflating `\u{fe0f}`/`\u{200d}` modifiers so
+/// untrusted titles (OSC 2) never overflow borders or sidebar rails.
 pub(crate) fn truncate(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
-        out.push('…');
-        out
+    if max == 0 {
+        return String::new();
     }
+    let clean: String = s
+        .chars()
+        .filter(|&c| !c.is_control() && c != '\u{fe0f}' && c != '\u{200d}')
+        .collect();
+    if UnicodeWidthStr::width(clean.as_str()) <= max {
+        return clean;
+    }
+    let budget = max.saturating_sub(1);
+    let mut out = String::new();
+    let mut width = 0usize;
+    for ch in clean.chars() {
+        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if width + cw > budget {
+            break;
+        }
+        out.push(ch);
+        width += cw;
+    }
+    out.push('…');
+    out
 }
 
 #[cfg(test)]
@@ -423,5 +443,18 @@ mod tests {
 
         assert!(FleetSummary::default().is_empty());
         assert!(fleet_badge_segments(FleetSummary::default()).is_empty());
+    }
+
+    #[test]
+    fn truncate_respects_display_width_and_strips_control_chars() {
+        assert_eq!(truncate("hello", 10), "hello");
+        assert_eq!(truncate("abcdef", 4), "abc…");
+        // Wide CJK / emoji characters occupy 2 columns each; output must never
+        // exceed `max` display columns.
+        let wide = truncate("🚀deploy🚀", 6);
+        assert!(UnicodeWidthStr::width(wide.as_str()) <= 6, "got {wide:?}");
+        assert!(wide.ends_with('…'));
+        // Control characters and FE0F are stripped from untrusted titles.
+        assert_eq!(truncate("bad\x1b[31mtitle\r\n", 20), "bad[31mtitle");
     }
 }

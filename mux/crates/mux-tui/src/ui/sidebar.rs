@@ -12,6 +12,7 @@ use std::time::Instant;
 use mux_core::{AgentState, AgentStateSource, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::Frame;
+use unicode_width::UnicodeWidthStr;
 
 use super::{agent_glyph_color, agent_state_glyph, truncate};
 use crate::app::{flash_active, App, Hit};
@@ -264,11 +265,11 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
                 .map(|b| format!("{b} · "))
                 .unwrap_or_default()
         };
-        let prefix_w = prefix.chars().count();
+        let prefix_w = UnicodeWidthStr::width(prefix.as_str());
         // Issue #78 AC6: the active pane's detected agent as a short
         // bracketed badge appended to the subtitle (e.g. `main.rs [claude]`).
         let badge = agent_badge(pane.and_then(|p| p.active_agent_name()));
-        let badge_w = badge.chars().count();
+        let badge_w = UnicodeWidthStr::width(badge.as_str());
         let screen_count = ws.screens.len();
         let sub_style = if active { active_style.add_modifier(Modifier::DIM) } else { dim };
         let mut sub_x: u16 = 2;
