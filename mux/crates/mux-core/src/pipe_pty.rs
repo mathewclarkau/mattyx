@@ -608,28 +608,9 @@ mod tests {
         assert!(pipes.surface_ids().is_empty(), "a refused spawn registers nothing");
     }
 
-    /// The point of the module (issue #215): spawning surfaces this way
-    /// opens no `/dev/pts` entry at all.
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn pipe_surfaces_open_no_kernel_pty() {
-        fn kernel_ptys() -> usize {
-            std::fs::read_dir("/proc/self/fd")
-                .into_iter()
-                .flatten()
-                .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
-                .filter(|target| target.to_string_lossy().starts_with("/dev/pts/"))
-                .count()
-        }
-
-        let pipes = PipeTransport::new();
-        let mux = Mux::new("pipe-no-pty", pipes.options(SurfaceOptions::default()));
-        let before = kernel_ptys();
-        let first = mux.new_workspace(None, None).unwrap();
-        let pane = mux.with_state(|s| s.pane_of(first.id).unwrap());
-        mux.split(pane, crate::SplitDir::Right, None).unwrap();
-        mux.new_tab(Some(pane), None, None).unwrap();
-        assert_eq!(pipes.surface_ids().len(), 3);
-        assert_eq!(kernel_ptys(), before, "pipe surfaces must not hold /dev/pts fds");
-    }
+    // The issue #215 invariant — spawning pipe surfaces opens no kernel
+    // `/dev/pts` fds — is asserted in tests/pipe_no_kernel_pty.rs. That
+    // check snapshots process-wide `/proc/self/fd`, so it cannot live in
+    // this lib test binary: sibling tests still open real PTYs in parallel
+    // (`real_pty_mux` in mux.rs).
 }

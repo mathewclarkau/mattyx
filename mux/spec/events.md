@@ -483,52 +483,50 @@ Example:
 
 ### notification
 
-| Field  | Value               |
-| ------ | ------------------- |
-| event  | `notification`      |
-| status | proposed            |
-| since  | proposed protocol 6 |
+| Field  | Value                             |
+| ------ | --------------------------------- |
+| event  | `notification`                    |
+| status | implemented (durable OSC replay)  |
+| since  | protocol 7 (issue #92, additive)  |
 
 Payload:
 
 ```text
 object{
   event:"notification",
-  notification:Id,
+  surface:Id,
+  id:uint64,
   title:string,
   body:string,
-  level:"info"|"warning"|"error",
-  surface:Id|null,
-  created_at_ms:uint64
+  timestamp_ms:uint64
 }
 ```
 
-Meaning: A notification was posted by `notify`, a hook, or an internal mux action.
+Meaning: A durable per-pane notification replayed on `subscribe` when `client` is supplied (oldest first by daemon-global monotonic `id`, strictly before live events). Stored records can also be queried on demand via `list-notifications` (advertised by `capabilities["list-notifications"] == true`) and marked read per client via `notify-ack`.
 
 Example:
 
 ```json
 {
   "event": "notification",
-  "notification": 44,
+  "surface": 1,
+  "id": 44,
   "title": "Build failed",
   "body": "api tests failed",
-  "level": "error",
-  "surface": 1,
-  "created_at_ms": 1710000000000
+  "timestamp_ms": 1710000000000
 }
 ```
 
-## Proposed Subscribe Filters
+## Subscribe Filters
 
-Protocol v6 extends `subscribe` with optional filters:
+Protocol 9 (additive, advertised by `capabilities["filtered-subscribe"] == true`) extends `subscribe` with optional server-side filters:
 
 Params:
 
-| Name       | JSON type       | Required/default | Constraints                      |
-| ---------- | --------------- | ---------------- | -------------------------------- |
-| `events`   | `array<string>` | default all      | Event names to include           |
-| `surfaces` | `array<IdRef>`  | default all      | Surface-scoped events to include |
+| Name       | JSON type       | Required/default | Constraints                                                  |
+| ---------- | --------------- | ---------------- | ------------------------------------------------------------ |
+| `events`   | `array<string>` | default all      | Event `"event"` names to include                             |
+| `surfaces` | `array<Id>`     | default all      | Numeric surface IDs to include (surface-scoped events only)  |
 
 Request:
 
@@ -536,9 +534,14 @@ Request:
 {
   "id": 1,
   "cmd": "subscribe",
-  "events": ["bell", "agent-state-changed"],
-  "surfaces": [1, "a8f3k2"]
+  "client": "my-client",
+  "events": ["bell", "agent-state-changed", "notification"],
+  "surfaces": [1, 2]
 }
 ```
 
-Filtering applies only to events produced after the subscription is registered. Non-surface events are included only when their event name matches `events` or when `events` is absent.
+- When `events` is set, only events whose JSON `"event"` string is in `events` are delivered.
+- When `surfaces` is set, only events belonging to a surface in `surfaces` (numeric `"surface"` field matching an entry in `surfaces`) are delivered; non-surface events (`tree-changed`, `empty`, `status`, `config-reload-requested`, `window-title-requested`) and `flash` events with `"surface": null` are filtered out.
+- When both `events` and `surfaces` are set, both predicates must match.
+- When both are omitted, all events are delivered (preserving unfiltered behaviour).
+- The same filter applies to the initial durable-notification replay when `client` is set.

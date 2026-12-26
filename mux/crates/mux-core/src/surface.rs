@@ -1508,9 +1508,9 @@ impl PtySurface {
         });
         // Nominal cell metrics; only pixel size reports observe these.
         let _ = term.resize(cols, rows, 8, 16);
-        let replay = term.vt_replay().unwrap_or_default();
         let mut taps = self.taps.lock().unwrap();
         if !taps.is_empty() {
+            let replay = term.vt_replay().unwrap_or_default();
             taps.retain(|tap| {
                 tap.send(AttachFrame::Resized { cols, rows, replay: replay.clone() }).is_ok()
             });

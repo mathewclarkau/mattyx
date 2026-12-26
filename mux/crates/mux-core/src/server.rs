@@ -121,7 +121,7 @@
 //! the verbs through the `identify` capability keys `reload-config`,
 //! `window-title` and `scroll-changed`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -202,6 +202,15 @@ pub const CAP_SCROLL_CHANGED: &str = "scroll-changed";
 /// `capabilities` object. A daemon reporting it implements the additive
 /// `respawn` verb (re-run a dead pane's recorded command in place).
 pub const CAP_RESPAWN: &str = "respawn";
+
+/// Additive capability key in the `identify` response's `capabilities`
+/// object advertising the `list-notifications` RPC.
+pub const CAP_LIST_NOTIFICATIONS: &str = "list-notifications";
+
+/// Additive capability key in the `identify` response's `capabilities`
+/// object advertising server-side `events`/`surfaces` filtering on
+/// `subscribe`.
+pub const CAP_FILTERED_SUBSCRIBE: &str = "filtered-subscribe";
 
 /// True when an `identify` response's `data` advertises the input-ACK
 /// capability (issue #88).
@@ -370,6 +379,9 @@ pub fn is_session_socket_live(socket_path: &Path) -> bool {
 pub fn client_socket_path(session: &str) -> PathBuf {
     let canonical = default_socket_path(session);
     let canonical_live = is_session_socket_live(&canonical);
+    if canonical_live {
+        return canonical;
+    }
     let legacy = platform::legacy_runtime_dir().join(format!("{session}.sock"));
     let legacy_live = is_session_socket_live(&legacy);
     platform::pick_runtime_socket(canonical, legacy, canonical_live, legacy_live)
@@ -847,9 +859,16 @@ enum Command {
     /// BEFORE any live events from the subscription, then streams live as
     /// before. Absent (old clients) means no replay and the empty-string
     /// client key — the pre-#92 behaviour.
+    ///
+    /// Optional `events` and `surfaces` restrict both replayed and live
+    /// events server-side (additive, advertised via `filtered-subscribe`).
     Subscribe {
         #[serde(default)]
         client: Option<String>,
+        #[serde(default)]
+        events: Option<Vec<String>>,
+        #[serde(default)]
+        surfaces: Option<Vec<SurfaceId>>,
     },
     /// Issue #92: mark durable notifications read for a client.
     ///
@@ -867,6 +886,15 @@ enum Command {
         notification_id: Option<u64>,
         #[serde(default)]
         client: Option<String>,
+    },
+    /// List stored durable notifications with per-client unread status.
+    ListNotifications {
+        #[serde(default)]
+        client: Option<String>,
+        #[serde(default)]
+        surface: Option<SurfaceId>,
+        #[serde(default)]
+        unread_only: bool,
     },
     /// Stream a surface: vt-state event followed by live output events.
     AttachSurface {
@@ -1490,14 +1518,23 @@ fn handle_connection(mux: Arc<Mux>, stream: Box<dyn transport::Stream>) {
                     },
                 }
             }
-            Err(e) => Response {
-                id: None,
-                ok: false,
-                data: None,
-                error: Some(format!("bad request: {e}")),
-                code: None,
-                zoomed: None,
-            },
+            Err(e) => {
+                // Preserve the caller's request `id` when the outer JSON object
+                // carried one (e.g. an unknown command or schema drift), so
+                // multiplexing clients route the error immediately instead of
+                // timing out waiting for a matching id.
+                let id = serde_json::from_str::<Value>(&line)
+                    .ok()
+                    .and_then(|v| v.get("id").cloned());
+                Response {
+                    id,
+                    ok: false,
+                    data: None,
+                    error: Some(format!("bad request: {e}")),
+                    code: None,
+                    zoomed: None,
+                }
+            }
         };
         let Ok(value) = serde_json::to_value(&response) else { break };
         if writer.send(&value).is_err() {
@@ -1518,6 +1555,146 @@ fn notification_json(record: crate::notify::NotificationRecord) -> Value {
         "body": record.body,
         "timestamp_ms": record.timestamp_ms,
     })
+}
+
+/// Optional server-side filter attached to a `subscribe` stream.
+/// When `events` is `Some`, only events whose JSON `"event"` name is in the
+/// set are delivered. When `surfaces` is `Some`, only events belonging to a
+/// surface in the set are delivered. When both are `Some`, both must match.
+struct SubscribeFilter {
+    events: Option<HashSet<String>>,
+    surfaces: Option<HashSet<SurfaceId>>,
+}
+
+impl SubscribeFilter {
+    fn new(events: Option<Vec<String>>, surfaces: Option<Vec<SurfaceId>>) -> Self {
+        Self {
+            events: events.map(|list| list.into_iter().collect()),
+            surfaces: surfaces.map(|list| list.into_iter().collect()),
+        }
+    }
+
+    fn matches_parts(&self, event_name: &str, surface: Option<SurfaceId>) -> bool {
+        if let Some(allowed_events) = &self.events {
+            if !allowed_events.contains(event_name) {
+                return false;
+            }
+        }
+        if let Some(allowed_surfaces) = &self.surfaces {
+            let Some(sid) = surface else {
+                return false;
+            };
+            if !allowed_surfaces.contains(&sid) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn matches_json(&self, value: &Value) -> bool {
+        if self.events.is_none() && self.surfaces.is_none() {
+            return true;
+        }
+        let event_name = value.get("event").and_then(Value::as_str).unwrap_or("");
+        let surface = value.get("surface").and_then(Value::as_u64);
+        self.matches_parts(event_name, surface)
+    }
+
+    fn matches_mux_event(&self, event: &MuxEvent) -> bool {
+        if self.events.is_none() && self.surfaces.is_none() {
+            return true;
+        }
+        let (event_name, surface) = mux_event_filter_key(event);
+        self.matches_parts(event_name, surface)
+    }
+}
+
+fn mux_event_filter_key(event: &MuxEvent) -> (&'static str, Option<SurfaceId>) {
+    match event {
+        MuxEvent::SurfaceOutput(id) => ("surface-output", Some(*id)),
+        MuxEvent::SurfaceResized { surface, .. } => ("surface-resized", Some(*surface)),
+        MuxEvent::SurfaceExited(id) => ("surface-exited", Some(*id)),
+        MuxEvent::TitleChanged(id) => ("title-changed", Some(*id)),
+        MuxEvent::Bell(id) => ("bell", Some(*id)),
+        MuxEvent::Flash { surface, .. } => ("flash", *surface),
+        MuxEvent::Status(_) => ("status", None),
+        MuxEvent::ConfigReloadRequested => ("config-reload-requested", None),
+        MuxEvent::WindowTitleRequested(_) => ("window-title-requested", None),
+        MuxEvent::ScrollChanged { surface, .. } => ("scroll-changed", Some(*surface)),
+        MuxEvent::TreeChanged => ("tree-changed", None),
+        MuxEvent::Empty => ("empty", None),
+        MuxEvent::AgentStateChanged { surface, .. } => ("agent-state-changed", Some(*surface)),
+        MuxEvent::OscNotification { surface, .. } => ("osc-notification", Some(*surface)),
+        MuxEvent::ClipboardStore { surface, .. } => ("clipboard-store", Some(*surface)),
+    }
+}
+
+fn mux_event_json(event: &MuxEvent) -> Value {
+    match event {
+        MuxEvent::SurfaceOutput(id) => {
+            json!({"event": "surface-output", "surface": id})
+        }
+        MuxEvent::SurfaceResized { surface, cols, rows } => {
+            json!({
+                "event": "surface-resized",
+                "surface": surface,
+                "cols": cols,
+                "rows": rows,
+            })
+        }
+        MuxEvent::SurfaceExited(id) => {
+            json!({"event": "surface-exited", "surface": id})
+        }
+        MuxEvent::TitleChanged(id) => {
+            json!({"event": "title-changed", "surface": id})
+        }
+        MuxEvent::Bell(id) => json!({"event": "bell", "surface": id}),
+        MuxEvent::Flash { workspace, surface } => json!({
+            "event": "flash",
+            "workspace": workspace,
+            "surface": surface,
+        }),
+        MuxEvent::Status(message) => {
+            json!({"event": "status", "message": message})
+        }
+        MuxEvent::ConfigReloadRequested => {
+            json!({"event": "config-reload-requested"})
+        }
+        MuxEvent::WindowTitleRequested(title) => {
+            json!({"event": "window-title-requested", "title": title})
+        }
+        MuxEvent::ScrollChanged { surface, offset, at_bottom } => json!({
+            "event": "scroll-changed",
+            "surface": surface,
+            "offset": offset,
+            "at_bottom": at_bottom,
+        }),
+        MuxEvent::TreeChanged => json!({"event": "tree-changed"}),
+        MuxEvent::Empty => json!({"event": "empty"}),
+        MuxEvent::AgentStateChanged { surface, previous, report } => json!({
+            "event": "agent-state-changed",
+            "surface": surface,
+            "previous": previous.map(|s| s.as_str()),
+            "state": report.state.as_str(),
+            "source": report.source.as_str(),
+            "session": report.session,
+            "agent": report.agent,
+            "message": report.message,
+            "updated_at_ms": report.updated_at_ms,
+            "state_seq": report.state_seq,
+        }),
+        MuxEvent::OscNotification { surface, title, body } => json!({
+            "event": "osc-notification",
+            "surface": surface,
+            "title": title,
+            "body": body,
+        }),
+        MuxEvent::ClipboardStore { surface, text } => json!({
+            "event": "clipboard-store",
+            "surface": surface,
+            "text": text,
+        }),
+    }
 }
 
 fn node_json(node: &Node) -> Value {
@@ -2231,6 +2408,8 @@ fn handle_command(
                 CAP_WINDOW_TITLE: true,
                 CAP_SCROLL_CHANGED: true,
                 CAP_RESPAWN: true,
+                CAP_LIST_NOTIFICATIONS: true,
+                CAP_FILTERED_SUBSCRIBE: true,
             },
             "session": mux.session_name(),
             "pid": std::process::id(),
@@ -3398,11 +3577,12 @@ fn handle_command(
                 "surfaces": summary.surfaces,
             }))
         }
-        Command::Subscribe { client } => {
+        Command::Subscribe { client, events, surfaces } => {
             // Issue #95: a subscribing client is an attached client; the
             // session is live from here, so an empty tree at shutdown means
             // the user really emptied it (and the snapshot may be removed).
             mux.mark_client_attached();
+            let filter = SubscribeFilter::new(events, surfaces);
             // Issue #92: durable-notification replay. Subscribe BEFORE
             // snapshotting the unread set so a notification that fires
             // concurrently is either in the snapshot or arrives live —
@@ -3413,15 +3593,16 @@ fn handle_command(
             // client sees all replayed records (oldest first) strictly
             // before any live event: a live OSC notification can never
             // overtake a replayed older one.
-            let replay = match client.as_deref() {
+            let events_rx = mux.subscribe();
+            let replay: Vec<Value> = match client.as_deref() {
                 Some(client) => mux
                     .unread_notifications(client, None)
                     .into_iter()
                     .map(notification_json)
+                    .filter(|v| filter.matches_json(v))
                     .collect(),
                 None => Vec::new(),
             };
-            let events = mux.subscribe();
             for value in &replay {
                 if writer.send(value).is_err() {
                     return Ok(json!({}));
@@ -3429,72 +3610,11 @@ fn handle_command(
             }
             let writer = writer.clone();
             std::thread::Builder::new().name("mux-events-out".into()).spawn(move || {
-                while let Ok(event) = events.recv() {
-                    let value = match &event {
-                        MuxEvent::SurfaceOutput(id) => {
-                            json!({"event": "surface-output", "surface": id})
-                        }
-                        MuxEvent::SurfaceResized { surface, cols, rows } => {
-                            json!({
-                                "event": "surface-resized",
-                                "surface": surface,
-                                "cols": cols,
-                                "rows": rows,
-                            })
-                        }
-                        MuxEvent::SurfaceExited(id) => {
-                            json!({"event": "surface-exited", "surface": id})
-                        }
-                        MuxEvent::TitleChanged(id) => {
-                            json!({"event": "title-changed", "surface": id})
-                        }
-                        MuxEvent::Bell(id) => json!({"event": "bell", "surface": id}),
-                        MuxEvent::Flash { workspace, surface } => json!({
-                            "event": "flash",
-                            "workspace": workspace,
-                            "surface": surface,
-                        }),
-                        MuxEvent::Status(message) => {
-                            json!({"event": "status", "message": message})
-                        }
-                        MuxEvent::ConfigReloadRequested => {
-                            json!({"event": "config-reload-requested"})
-                        }
-                        MuxEvent::WindowTitleRequested(title) => {
-                            json!({"event": "window-title-requested", "title": title})
-                        }
-                        MuxEvent::ScrollChanged { surface, offset, at_bottom } => json!({
-                            "event": "scroll-changed",
-                            "surface": surface,
-                            "offset": offset,
-                            "at_bottom": at_bottom,
-                        }),
-                        MuxEvent::TreeChanged => json!({"event": "tree-changed"}),
-                        MuxEvent::Empty => json!({"event": "empty"}),
-                        MuxEvent::AgentStateChanged { surface, previous, report } => json!({
-                            "event": "agent-state-changed",
-                            "surface": surface,
-                            "previous": previous.map(|s| s.as_str()),
-                            "state": report.state.as_str(),
-                            "source": report.source.as_str(),
-                            "session": report.session,
-                            "agent": report.agent,
-                            "message": report.message,
-                            "updated_at_ms": report.updated_at_ms,
-                            "state_seq": report.state_seq,
-                        }),
-                        MuxEvent::OscNotification { surface, title, body } => json!({
-                            "event": "osc-notification",
-                            "surface": surface,
-                            "title": title,
-                            "body": body,
-                        }),
-                        MuxEvent::ClipboardStore { surface, text } => json!({
-                            "event": "clipboard-store",
-                            "surface": surface,
-                            "text": text,
-                        }),
-                    };
+                while let Ok(event) = events_rx.recv() {
+                    if !filter.matches_mux_event(&event) {
+                        continue;
+                    }
+                    let value = mux_event_json(&event);
                     if writer.send(&value).is_err() {
                         break;
                     }
@@ -3516,6 +3636,24 @@ fn handle_command(
                     .collect::<Vec<_>>(),
                 "unread": mux.unread_notifications(&client, surface).len(),
             }))
+        }
+        Command::ListNotifications { client, surface, unread_only } => {
+            let client = client.as_deref().unwrap_or("");
+            let notifications = mux
+                .list_notifications(client, surface, unread_only)
+                .into_iter()
+                .map(|(record, unread)| {
+                    json!({
+                        "id": record.id,
+                        "surface": record.surface,
+                        "title": record.title,
+                        "body": record.body,
+                        "timestamp_ms": record.timestamp_ms,
+                        "unread": unread,
+                    })
+                })
+                .collect::<Vec<_>>();
+            Ok(json!({ "notifications": notifications }))
         }
         Command::AttachSurface { surface: surface_id } => {
             // Issue #95: a direct surface attach is an attached client too.
@@ -4393,5 +4531,88 @@ mod tests {
             window_title_osc("a\x1bb\x07c").as_slice(),
             b"\x1b]0;a b c\x07\x1b]2;a b c\x07"
         );
+    }
+
+    #[test]
+    fn mux_event_filter_key_matches_serialized_json_for_every_variant() {
+        use crate::{AgentReport, AgentState, AgentStateSource};
+        let events = vec![
+            MuxEvent::SurfaceOutput(1),
+            MuxEvent::SurfaceResized { surface: 2, cols: 80, rows: 24 },
+            MuxEvent::SurfaceExited(3),
+            MuxEvent::TitleChanged(4),
+            MuxEvent::Bell(5),
+            MuxEvent::Flash { workspace: 1, surface: Some(6) },
+            MuxEvent::Flash { workspace: 1, surface: None },
+            MuxEvent::Status("ok".into()),
+            MuxEvent::ConfigReloadRequested,
+            MuxEvent::WindowTitleRequested("hi".into()),
+            MuxEvent::ScrollChanged { surface: 7, offset: 3, at_bottom: false },
+            MuxEvent::TreeChanged,
+            MuxEvent::Empty,
+            MuxEvent::AgentStateChanged {
+                surface: 8,
+                previous: Some(AgentState::Working),
+                report: AgentReport {
+                    state: AgentState::Blocked,
+                    source: AgentStateSource::Hook,
+                    session: None,
+                    agent: Some("claude".into()),
+                    message: None,
+                    updated_at_ms: 42,
+                    state_seq: 1,
+                },
+            },
+            MuxEvent::OscNotification { surface: 9, title: "t".into(), body: "b".into() },
+            MuxEvent::ClipboardStore { surface: 10, text: "hello".into() },
+        ];
+        for ev in events {
+            let value = mux_event_json(&ev);
+            let (name, surface) = mux_event_filter_key(&ev);
+            assert_eq!(value.get("event").and_then(Value::as_str), Some(name), "for {ev:?}");
+            assert_eq!(value.get("surface").and_then(Value::as_u64), surface, "for {ev:?}");
+        }
+    }
+
+    #[test]
+    fn subscribe_filter_semantics() {
+        let unfiltered = SubscribeFilter::new(None, None);
+        assert!(unfiltered.matches_mux_event(&MuxEvent::TreeChanged));
+        assert!(unfiltered.matches_mux_event(&MuxEvent::Bell(1)));
+        assert!(unfiltered.matches_json(&json!({"event": "notification", "surface": 1})));
+
+        let by_event = SubscribeFilter::new(Some(vec!["bell".into(), "tree-changed".into()]), None);
+        assert!(by_event.matches_mux_event(&MuxEvent::Bell(1)));
+        assert!(by_event.matches_mux_event(&MuxEvent::TreeChanged));
+        assert!(!by_event.matches_mux_event(&MuxEvent::TitleChanged(1)));
+        assert!(!by_event.matches_json(&json!({"event": "notification", "surface": 1})));
+
+        let by_surface = SubscribeFilter::new(None, Some(vec![10, 20]));
+        assert!(by_surface.matches_mux_event(&MuxEvent::Bell(10)));
+        assert!(!by_surface.matches_mux_event(&MuxEvent::Bell(30)));
+        assert!(by_surface.matches_mux_event(&MuxEvent::Flash { workspace: 1, surface: Some(20) }));
+        assert!(!by_surface.matches_mux_event(&MuxEvent::Flash { workspace: 1, surface: None }));
+        assert!(!by_surface.matches_mux_event(&MuxEvent::TreeChanged));
+        assert!(by_surface.matches_json(&json!({"event": "notification", "surface": 10})));
+        assert!(!by_surface.matches_json(&json!({"event": "notification", "surface": 30})));
+
+        let combined = SubscribeFilter::new(
+            Some(vec!["bell".into(), "notification".into()]),
+            Some(vec![10]),
+        );
+        assert!(combined.matches_mux_event(&MuxEvent::Bell(10)));
+        assert!(!combined.matches_mux_event(&MuxEvent::Bell(20)));
+        assert!(!combined.matches_mux_event(&MuxEvent::TitleChanged(10)));
+        assert!(!combined.matches_mux_event(&MuxEvent::TreeChanged));
+        assert!(combined.matches_json(&json!({"event": "notification", "surface": 10})));
+        assert!(!combined.matches_json(&json!({"event": "notification", "surface": 20})));
+
+        let empty_events = SubscribeFilter::new(Some(vec![]), None);
+        assert!(!empty_events.matches_mux_event(&MuxEvent::Bell(1)));
+        assert!(!empty_events.matches_mux_event(&MuxEvent::TreeChanged));
+
+        let empty_surfaces = SubscribeFilter::new(None, Some(vec![]));
+        assert!(!empty_surfaces.matches_mux_event(&MuxEvent::Bell(1)));
+        assert!(!empty_surfaces.matches_mux_event(&MuxEvent::TreeChanged));
     }
 }

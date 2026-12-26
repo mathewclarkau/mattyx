@@ -7,6 +7,7 @@ use alacritty_terminal::term::{TermDamage, TermMode};
 use alacritty_terminal::vte::ansi::{
     Color, CursorShape as VteCursorShape, NamedColor,
 };
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::terminal::{
     default_palette_256, is_unwritten_blank, Rgb, Terminal, FLAG_BLINK,
@@ -76,6 +77,11 @@ pub struct Cell {
     pub inverse: bool,
     pub blink: bool,
     pub invisible: bool,
+    /// True when this cell is the leading column of a 2-column wide glyph.
+    pub wide: bool,
+    /// True when this cell is a wide-character continuation spacer (`WIDE_CHAR_SPACER`
+    /// or `LEADING_WIDE_CHAR_SPACER`).
+    pub wide_spacer: bool,
 }
 
 #[derive(Default)]
@@ -304,15 +310,11 @@ impl RenderState {
 fn fill_cell_from_term(src: &TermCell, dst: &mut Cell, reverse_screen: bool) {
     dst.text.clear();
     let flags = src.flags;
-    if !flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-        && !is_unwritten_blank(src)
-    {
-        dst.text.push(src.c);
-        if let Some(zw) = src.zerowidth() {
-            for &ch in zw {
-                dst.text.push(ch);
-            }
-        }
+    dst.wide = flags.contains(Flags::WIDE_CHAR);
+    dst.wide_spacer = flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER);
+
+    if !dst.wide_spacer && !is_unwritten_blank(src) {
+        sanitize_cell_text(src.c, src.zerowidth(), dst.wide, &mut dst.text);
     }
 
     dst.fg = map_color_spec(src.fg);
@@ -325,6 +327,54 @@ fn fill_cell_from_term(src: &TermCell, dst: &mut Cell, reverse_screen: bool) {
     dst.inverse = flags.contains(Flags::INVERSE) ^ reverse_screen;
     dst.blink = flags.contains(FLAG_BLINK);
     dst.invisible = flags.contains(Flags::HIDDEN);
+}
+
+/// Sanitize a VT cell's base character + combining/zerowidth characters so
+/// emitting it to a host terminal never injects raw control codes or inflates
+/// a cell beyond its allocated VT column width (`1` for normal, `2` for wide).
+///
+/// Key protections:
+/// - C0/DEL/C1 control characters are replaced/dropped so Ratatui never writes
+///   raw escapes or cursor-motion bytes to the host terminal.
+/// - Emoji Variation Selector-16 (`U+FE0F`) is dropped on 1-column cells:
+///   `alacritty_terminal` packs `U+FE0F` into `zerowidth()` without widening
+///   the cell, while host terminals (Ghostty, iTerm2, Kitty, Terminal.app)
+///   render `<sym>\u{fe0f}` at width 2, shifting the row onto pane borders.
+/// - Zero-Width Joiner (`U+200D`) terminates the cluster so multi-emoji ZWJ
+///   sequences cannot expand to width 2 or 4 in terminals without ligature
+///   support.
+/// - Final `UnicodeWidthStr::width` is clamped to `allowed_width`.
+fn sanitize_cell_text(base: char, zerowidth: Option<&[char]>, wide: bool, out: &mut String) {
+    let allowed_width = if wide { 2 } else { 1 };
+    let clean_base = if base.is_control() { ' ' } else { base };
+    let base_width = UnicodeWidthChar::width(clean_base).unwrap_or(0);
+    if base_width > allowed_width {
+        out.push(' ');
+        return;
+    }
+    out.push(clean_base);
+
+    if let Some(zw) = zerowidth {
+        for &ch in zw {
+            if ch.is_control() {
+                continue;
+            }
+            // Stop at ZWJ so joined emoji clusters cannot widen past the cell.
+            if ch == '\u{200d}' {
+                break;
+            }
+            // Drop Emoji Presentation Selector (FE0F) and skin-tone modifiers
+            // on 1-column cells so host terminals do not widen them to 2 cols.
+            if !wide && (ch == '\u{fe0f}' || ('\u{1f3fb}'..='\u{1f3ff}').contains(&ch)) {
+                continue;
+            }
+            let prev_len = out.len();
+            out.push(ch);
+            if UnicodeWidthStr::width(out.as_str()) > allowed_width {
+                out.truncate(prev_len);
+            }
+        }
+    }
 }
 
 fn map_color_spec(color: Color) -> ColorSpec {
@@ -353,3 +403,40 @@ const _: fn() = || {
     fn assert_send<T: Send>() {}
     assert_send::<RenderState>();
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_strips_control_chars_from_base_and_zerowidth() {
+        let mut out = String::new();
+        sanitize_cell_text('\x1b', Some(&['\r', '\n', '\x7f']), false, &mut out);
+        assert_eq!(out, " ");
+    }
+
+    #[test]
+    fn sanitize_strips_fe0f_and_zwj_from_single_width_cells_but_keeps_accents() {
+        let mut warn = String::new();
+        sanitize_cell_text('⚠', Some(&['\u{fe0f}']), false, &mut warn);
+        assert_eq!(warn, "⚠");
+        assert_eq!(UnicodeWidthStr::width(warn.as_str()), 1);
+
+        let mut accented = String::new();
+        sanitize_cell_text('e', Some(&['\u{0301}']), false, &mut accented);
+        assert_eq!(accented, "e\u{0301}");
+        assert_eq!(UnicodeWidthStr::width(accented.as_str()), 1);
+
+        let mut zwj = String::new();
+        sanitize_cell_text('👨', Some(&['\u{200d}', '💻']), true, &mut zwj);
+        assert_eq!(zwj, "👨");
+        assert!(UnicodeWidthStr::width(zwj.as_str()) <= 2);
+    }
+
+    #[test]
+    fn sanitize_clamps_wide_base_char_when_cell_not_marked_wide() {
+        let mut out = String::new();
+        sanitize_cell_text('中', None, false, &mut out);
+        assert_eq!(out, " ");
+    }
+}

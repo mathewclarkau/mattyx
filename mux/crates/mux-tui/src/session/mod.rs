@@ -10,7 +10,7 @@
 mod daemon;
 mod reattach;
 mod remote;
-mod tree;
+pub(crate) mod tree;
 
 pub(crate) use daemon::ensure_session_daemon;
 pub(crate) use reattach::{connect_with_retry, plan_swap_recovery, SwapRecovery};
@@ -28,6 +28,17 @@ use serde_json::json;
 
 pub use remote::{RemoteSession, RemoteSurface};
 pub use tree::{parse_tree, TreeView};
+
+/// A durable notification record returned by [`Session::list_notifications`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotificationItem {
+    pub id: u64,
+    pub surface: SurfaceId,
+    pub title: String,
+    pub body: String,
+    pub timestamp_ms: u64,
+    pub unread: bool,
+}
 
 pub enum Session {
     /// In-process mux. Interactive `mtyx` always attaches to a daemon
@@ -121,6 +132,19 @@ impl Session {
 
     pub fn surface(&self, id: SurfaceId) -> Option<SurfaceHandle> {
         self.surface_sized(id, None)
+    }
+
+    /// Return a handle only when `id` is already locally available (always
+    /// `Some` for an existing local surface; only already-attached mirrors
+    /// for a remote session, so layout passes do not eagerly attach hidden
+    /// background tabs before the first frame).
+    pub fn existing_surface(&self, id: SurfaceId) -> Option<SurfaceHandle> {
+        match self {
+            Session::Local(mux) => mux.surface(id).map(SurfaceHandle::Local),
+            Session::Remote(remote) => remote
+                .existing_surface(id)
+                .map(|surface| SurfaceHandle::Remote(surface, remote.clone())),
+        }
     }
 
     /// Like [`Session::surface`], but passes the render size for remote
@@ -412,6 +436,81 @@ impl Session {
                     json!({"cmd": "move-workspace", "workspace": workspace, "index": index}),
                 );
             }
+        }
+    }
+
+    /// List durable notifications across all surfaces, ordered by `id`
+    /// ascending. When `unread_only` is `true`, only notifications past the
+    /// client's read mark are returned.
+    pub fn list_notifications(&self, unread_only: bool) -> Vec<NotificationItem> {
+        match self {
+            Session::Local(mux) => {
+                if unread_only {
+                    mux.unread_notifications("", None)
+                        .into_iter()
+                        .map(|r| NotificationItem {
+                            id: r.id,
+                            surface: r.surface,
+                            title: r.title,
+                            body: r.body,
+                            timestamp_ms: r.timestamp_ms,
+                            unread: true,
+                        })
+                        .collect()
+                } else {
+                    mux.all_notifications()
+                        .into_iter()
+                        .map(|r| {
+                            let mark = mux.client_read_mark("", r.surface).unwrap_or(0);
+                            NotificationItem {
+                                id: r.id,
+                                surface: r.surface,
+                                title: r.title,
+                                body: r.body,
+                                timestamp_ms: r.timestamp_ms,
+                                unread: r.id > mark,
+                            }
+                        })
+                        .collect()
+                }
+            }
+            Session::Remote(remote) => remote.list_notifications(unread_only),
+        }
+    }
+
+    /// Mark durable notifications read for this client. Passing `surface: None`
+    /// applies to every surface; passing `notification_id: None` advances to
+    /// each surface's latest stored id.
+    pub fn ack_notification(
+        &self,
+        surface: Option<SurfaceId>,
+        notification_id: Option<u64>,
+    ) {
+        match self {
+            Session::Local(mux) => {
+                mux.ack_notifications("", surface, notification_id);
+            }
+            Session::Remote(remote) => {
+                remote.ack_notification(surface, notification_id);
+            }
+        }
+    }
+
+    /// Clear a finished `Done` agent state back to `Idle` once the operator
+    /// interacts with the pane (e.g. starts typing the next prompt).
+    pub fn clear_done_state(&self, surface: SurfaceId) {
+        match self {
+            Session::Local(mux) => {
+                let _ = mux.report_agent(
+                    surface,
+                    mux_core::AgentState::Idle,
+                    mux_core::AgentStateSource::Socket,
+                    None,
+                    None,
+                    None,
+                );
+            }
+            Session::Remote(remote) => remote.clear_done_state(surface),
         }
     }
 }
@@ -826,5 +925,45 @@ mod tests {
         let mux = Mux::new("smgr-sock", SurfaceOptions::default());
         let unserved = Session::Local(mux);
         assert_eq!(unserved.socket_path(), None);
+    }
+
+    #[test]
+    fn local_session_lists_and_acks_notifications() {
+        let mux = Mux::new("notify-test", SurfaceOptions::default());
+        let n1 = mux.record_notification(10, "Build".into(), "failed".into());
+        let n2 = mux.record_notification(10, "Test".into(), "3 failed".into());
+        let n3 = mux.record_notification(20, "Agent".into(), "needs approval".into());
+        let session = Session::Local(mux);
+
+        let unread = session.list_notifications(true);
+        assert_eq!(unread.len(), 3);
+        assert_eq!(unread[0].id, n1.id);
+        assert_eq!(unread[1].id, n2.id);
+        assert_eq!(unread[2].id, n3.id);
+        assert!(unread.iter().all(|item| item.unread));
+
+        // Ack only the first notification on surface 10.
+        session.ack_notification(Some(10), Some(n1.id));
+        let unread = session.list_notifications(true);
+        assert_eq!(unread.iter().map(|i| i.id).collect::<Vec<_>>(), vec![n2.id, n3.id]);
+
+        // Full list preserves read vs unread status.
+        let all = session.list_notifications(false);
+        assert_eq!(all.len(), 3);
+        assert!(!all[0].unread);
+        assert!(all[1].unread);
+        assert!(all[2].unread);
+
+        // Ack all notifications on surface 10.
+        session.ack_notification(Some(10), None);
+        let unread = session.list_notifications(true);
+        assert_eq!(unread.iter().map(|i| i.id).collect::<Vec<_>>(), vec![n3.id]);
+
+        // Ack all across all surfaces.
+        session.ack_notification(None, None);
+        assert!(session.list_notifications(true).is_empty());
+        let all = session.list_notifications(false);
+        assert_eq!(all.len(), 3);
+        assert!(all.iter().all(|item| !item.unread));
     }
 }

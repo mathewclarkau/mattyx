@@ -174,6 +174,17 @@ fn identify_envelope_and_data_shape() {
         capabilities["respawn"].is_boolean(),
         "capabilities.respawn must be a bool (issue #214): {capabilities}"
     );
+    // Additive capabilities for `list-notifications` and filtered `subscribe`.
+    assert_eq!(
+        capabilities["list-notifications"],
+        json!(true),
+        "capabilities.list-notifications must be true: {capabilities}"
+    );
+    assert_eq!(
+        capabilities["filtered-subscribe"],
+        json!(true),
+        "capabilities.filtered-subscribe must be true: {capabilities}"
+    );
     // Issue #195 additive reply key (no protocol bump, no capability: the
     // stalled stream is told with the existing `status` event).
     assert!(
@@ -1361,6 +1372,342 @@ fn attach_surface_and_vt_state_replay_match_read_screen() {
     );
 }
 
+/// Open a `subscribe` stream with arbitrary request parameters, returning
+/// any events emitted before the command reply alongside the open reader.
+fn subscribe_with_request(
+    socket: &Path,
+    request: Value,
+    expected_id: u64,
+) -> (Vec<Value>, BufReader<Box<dyn transport::Stream>>) {
+    let stream = connect(socket);
+    let mut writer = stream.try_clone_box().unwrap();
+    let mut reader = BufReader::new(stream);
+    let _ = reader.get_ref().set_read_timeout(Some(Duration::from_secs(10)));
+    writeln!(writer, "{}", serde_json::to_string(&request).unwrap()).unwrap();
+    let mut pre_reply = Vec::new();
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).expect("subscribe reply must arrive");
+        assert!(n > 0, "subscribe stream closed before its reply");
+        let value: Value = serde_json::from_str(&line).unwrap();
+        if value.get("event").is_none() {
+            assert_envelope(&value, expected_id);
+            return (pre_reply, reader);
+        }
+        pre_reply.push(value);
+    }
+}
+
+/// Read event lines until `stop` returns true, returning all received events
+/// including the stopping sentinel.
+fn collect_events_until(
+    reader: &mut BufReader<Box<dyn transport::Stream>>,
+    mut stop: impl FnMut(&Value) -> bool,
+) -> Vec<Value> {
+    let mut collected = Vec::new();
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).expect("event line must arrive");
+        assert!(n > 0, "event stream closed before sentinel event");
+        let value: Value = serde_json::from_str(&line).unwrap();
+        if value.get("event").is_some() {
+            let done = stop(&value);
+            collected.push(value);
+            if done {
+                return collected;
+            }
+        }
+    }
+}
+
+#[test]
+fn list_notifications_shape_and_filtering() {
+    let server = mux_with_workspace("wire-list-notifications");
+    let sock = &server.sock;
+    let s1 = server.surface;
+    let s2 = server.mux.new_workspace(Some("second".into()), None).unwrap().id;
+
+    // Empty state returns an empty array.
+    let empty = rpc(sock, json!({"id": 200, "cmd": "list-notifications"}));
+    assert_envelope(&empty, 200);
+    assert_key_set(&empty["data"], &["notifications"]);
+    assert_eq!(empty["data"]["notifications"], json!([]));
+
+    let n1 = server.mux.record_notification(s1, "Build".into(), "first".into());
+    let n2 = server.mux.record_notification(s2, "".into(), "second".into());
+    let n3 = server.mux.record_notification(s1, "Tests".into(), "third".into());
+
+    // Default (omitted client => "", unread_only => false, surface => None):
+    // returns all notifications across surfaces ordered by id ascending.
+    let all = rpc(sock, json!({"id": 201, "cmd": "list-notifications"}));
+    assert_envelope(&all, 201);
+    let items = all["data"]["notifications"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    for item in items {
+        assert_key_set(item, &["id", "surface", "title", "body", "timestamp_ms", "unread"]);
+    }
+    assert_eq!(
+        items.iter().map(|i| (i["id"].as_u64(), i["surface"].as_u64(), i["unread"].as_bool())).collect::<Vec<_>>(),
+        vec![
+            (Some(n1.id), Some(s1), Some(true)),
+            (Some(n2.id), Some(s2), Some(true)),
+            (Some(n3.id), Some(s1), Some(true)),
+        ]
+    );
+    assert_eq!(items[0]["title"], json!("Build"));
+    assert_eq!(items[0]["body"], json!("first"));
+    assert!(items[0]["timestamp_ms"].is_u64());
+
+    // Partial ack for client "alice" on s1 up to n1.id.
+    let ack_alice = rpc(
+        sock,
+        json!({"id": 202, "cmd": "notify-ack", "client": "alice", "surface": s1, "notification_id": n1.id}),
+    );
+    assert_envelope(&ack_alice, 202);
+
+    // Ack all on default client "" for s2.
+    let ack_default = rpc(sock, json!({"id": 203, "cmd": "notify-ack", "surface": s2}));
+    assert_envelope(&ack_default, 203);
+
+    // Client "alice", all notifications: n1 read, n2 & n3 unread.
+    let alice_all = rpc(sock, json!({"id": 204, "cmd": "list-notifications", "client": "alice"}));
+    assert_envelope(&alice_all, 204);
+    assert_eq!(
+        alice_all["data"]["notifications"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| (i["id"].as_u64(), i["unread"].as_bool()))
+            .collect::<Vec<_>>(),
+        vec![(Some(n1.id), Some(false)), (Some(n2.id), Some(true)), (Some(n3.id), Some(true))]
+    );
+
+    // Client "alice", unread_only: only n2 and n3.
+    let alice_unread = rpc(
+        sock,
+        json!({"id": 205, "cmd": "list-notifications", "client": "alice", "unread_only": true}),
+    );
+    assert_envelope(&alice_unread, 205);
+    assert_eq!(
+        alice_unread["data"]["notifications"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| (i["id"].as_u64(), i["unread"].as_bool()))
+            .collect::<Vec<_>>(),
+        vec![(Some(n2.id), Some(true)), (Some(n3.id), Some(true))]
+    );
+
+    // Surface filter + client "alice" (both unread_only false and true).
+    let alice_s1_all = rpc(
+        sock,
+        json!({"id": 206, "cmd": "list-notifications", "client": "alice", "surface": s1}),
+    );
+    assert_envelope(&alice_s1_all, 206);
+    assert_eq!(
+        alice_s1_all["data"]["notifications"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| (i["id"].as_u64(), i["unread"].as_bool()))
+            .collect::<Vec<_>>(),
+        vec![(Some(n1.id), Some(false)), (Some(n3.id), Some(true))]
+    );
+
+    let alice_s1_unread = rpc(
+        sock,
+        json!({"id": 207, "cmd": "list-notifications", "client": "alice", "surface": s1, "unread_only": true}),
+    );
+    assert_envelope(&alice_s1_unread, 207);
+    assert_eq!(
+        alice_s1_unread["data"]["notifications"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["id"].as_u64())
+            .collect::<Vec<_>>(),
+        vec![Some(n3.id)]
+    );
+
+    // Default client (omitted): s2 was acked, so n2 is read while n1 & n3 stay unread.
+    let default_unread =
+        rpc(sock, json!({"id": 208, "cmd": "list-notifications", "unread_only": true}));
+    assert_envelope(&default_unread, 208);
+    assert_eq!(
+        default_unread["data"]["notifications"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["id"].as_u64())
+            .collect::<Vec<_>>(),
+        vec![Some(n1.id), Some(n3.id)]
+    );
+
+    // Client "bob" has independent read state: all unread.
+    let bob_unread = rpc(
+        sock,
+        json!({"id": 209, "cmd": "list-notifications", "client": "bob", "unread_only": true}),
+    );
+    assert_envelope(&bob_unread, 209);
+    assert_eq!(bob_unread["data"]["notifications"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn filtered_subscribe_events_surfaces_combined_and_unfiltered() {
+    let server = mux_with_workspace("wire-filtered-subscribe");
+    let sock = &server.sock;
+    let s1 = server.surface;
+    let s2 = server.mux.new_workspace(Some("s2".into()), None).unwrap().id;
+
+    // 1. Event-name filter only.
+    let (_, mut ev_only) = subscribe_with_request(
+        sock,
+        json!({"id": 210, "cmd": "subscribe", "events": ["bell", "status"]}),
+        210,
+    );
+    // 2. Surface filter only.
+    let (_, mut surf_only) = subscribe_with_request(
+        sock,
+        json!({"id": 211, "cmd": "subscribe", "surfaces": [s1]}),
+        211,
+    );
+    // 3. Combined events + surfaces filter.
+    let (_, mut combined) = subscribe_with_request(
+        sock,
+        json!({"id": 212, "cmd": "subscribe", "events": ["bell", "title-changed"], "surfaces": [s2]}),
+        212,
+    );
+    // 4. Unfiltered backwards-compat subscribe.
+    let (_, mut unfiltered) = subscribe_with_request(
+        sock,
+        json!({"id": 213, "cmd": "subscribe"}),
+        213,
+    );
+
+    // Emit a known sequence of events covering surface-scoped, optional-surface,
+    // and non-surface events, finishing with sentinels for each stream.
+    server.mux.emit(MuxEvent::TreeChanged);
+    server.mux.emit(MuxEvent::TitleChanged(s1));
+    server.mux.emit(MuxEvent::Bell(s1));
+    server.mux.emit(MuxEvent::Flash { workspace: 1, surface: None });
+    server.mux.emit(MuxEvent::Flash { workspace: 1, surface: Some(s1) });
+    server.mux.emit(MuxEvent::TitleChanged(s2));
+    server.mux.emit(MuxEvent::Bell(s2));
+    server.mux.emit(MuxEvent::Status("sentinel".into()));
+
+    // Event-name filter sees only bell(s1), bell(s2), status("sentinel").
+    let got_ev = collect_events_until(&mut ev_only, |v| {
+        v["event"] == "status" && v["message"] == "sentinel"
+    });
+    assert_eq!(
+        got_ev.iter().map(|v| (v["event"].as_str(), v["surface"].as_u64())).collect::<Vec<_>>(),
+        vec![
+            (Some("bell"), Some(s1)),
+            (Some("bell"), Some(s2)),
+            (Some("status"), None),
+        ]
+    );
+
+    // Surface filter [s1] sees only events with surface == s1 (including flash with Some(s1),
+    // excluding flash with None, TreeChanged, Status, and all s2 events).
+    let got_surf = collect_events_until(&mut surf_only, |v| {
+        v["event"] == "flash" && v["surface"] == json!(s1)
+    });
+    assert_eq!(
+        got_surf.iter().map(|v| (v["event"].as_str(), v["surface"].as_u64())).collect::<Vec<_>>(),
+        vec![
+            (Some("title-changed"), Some(s1)),
+            (Some("bell"), Some(s1)),
+            (Some("flash"), Some(s1)),
+        ]
+    );
+
+    // Combined filter sees only title-changed(s2) and bell(s2).
+    let got_combined = collect_events_until(&mut combined, |v| {
+        v["event"] == "bell" && v["surface"] == json!(s2)
+    });
+    assert_eq!(
+        got_combined.iter().map(|v| (v["event"].as_str(), v["surface"].as_u64())).collect::<Vec<_>>(),
+        vec![
+            (Some("title-changed"), Some(s2)),
+            (Some("bell"), Some(s2)),
+        ]
+    );
+
+    // Unfiltered receives every single event in order.
+    let got_all = collect_events_until(&mut unfiltered, |v| {
+        v["event"] == "status" && v["message"] == "sentinel"
+    });
+    assert_eq!(
+        got_all.iter().map(|v| (v["event"].as_str(), v["surface"].as_u64())).collect::<Vec<_>>(),
+        vec![
+            (Some("tree-changed"), None),
+            (Some("title-changed"), Some(s1)),
+            (Some("bell"), Some(s1)),
+            (Some("flash"), None),
+            (Some("flash"), Some(s1)),
+            (Some("title-changed"), Some(s2)),
+            (Some("bell"), Some(s2)),
+            (Some("status"), None),
+        ]
+    );
+}
+
+#[test]
+fn filtered_subscribe_applies_to_durable_notification_replay() {
+    let server = mux_with_workspace("wire-filtered-replay");
+    let sock = &server.sock;
+    let s1 = server.surface;
+    let s2 = server.mux.new_workspace(Some("s2".into()), None).unwrap().id;
+
+    let n1 = server.mux.record_notification(s1, "t1".into(), "from-s1".into());
+    let n2 = server.mux.record_notification(s2, "t2".into(), "from-s2".into());
+
+    // Surface filter restricts replayed durable notifications to s1.
+    let (replayed_s1, _r1) = subscribe_with_request(
+        sock,
+        json!({"id": 220, "cmd": "subscribe", "client": "c1", "surfaces": [s1]}),
+        220,
+    );
+    assert_eq!(replayed_s1.len(), 1);
+    assert_eq!(replayed_s1[0]["event"], json!("notification"));
+    assert_eq!(replayed_s1[0]["id"], json!(n1.id));
+    assert_eq!(replayed_s1[0]["surface"], json!(s1));
+
+    // Event filter excluding "notification" suppresses replay even when client is set.
+    let (replayed_none, _r2) = subscribe_with_request(
+        sock,
+        json!({"id": 221, "cmd": "subscribe", "client": "c1", "events": ["bell"]}),
+        221,
+    );
+    assert!(
+        replayed_none.is_empty(),
+        "events filter excluding notification must suppress replay: {replayed_none:?}"
+    );
+
+    // Combined events: ["notification"] + surfaces: [s2] replays only n2.
+    let (replayed_s2, _r3) = subscribe_with_request(
+        sock,
+        json!({"id": 222, "cmd": "subscribe", "client": "c1", "events": ["notification"], "surfaces": [s2]}),
+        222,
+    );
+    assert_eq!(replayed_s2.len(), 1);
+    assert_eq!(replayed_s2[0]["event"], json!("notification"));
+    assert_eq!(replayed_s2[0]["id"], json!(n2.id));
+    assert_eq!(replayed_s2[0]["surface"], json!(s2));
+
+    // Unfiltered with client replays both in id order (backwards compat).
+    let (replayed_all, _r4) = subscribe_with_request(
+        sock,
+        json!({"id": 223, "cmd": "subscribe", "client": "c1"}),
+        223,
+    );
+    assert_eq!(
+        replayed_all.iter().map(|v| v["id"].as_u64()).collect::<Vec<_>>(),
+        vec![Some(n1.id), Some(n2.id)]
+    );
+}
+
 #[test]
 fn osc52_clipboard_store_emits_event_on_subscribe_stream() {
     let server = mux_with_command(
@@ -1389,4 +1736,13 @@ fn osc52_clipboard_store_emits_event_on_subscribe_stream() {
     assert_key_set(&event, &["event", "surface", "text"]);
     assert_eq!(event["surface"], json!(server.surface));
     assert_eq!(event["text"], json!("hello"));
+}
+
+#[test]
+fn unknown_command_echoes_request_id_in_error_envelope() {
+    let server = mux_with_command("wire-unknown-cmd", vec!["/bin/cat".to_string()]);
+    let resp = rpc(&server.sock, json!({"id": 777, "cmd": "definitely-not-a-real-command"}));
+    assert_eq!(resp["id"], json!(777), "deserialization error must echo caller id: {resp}");
+    assert_eq!(resp["ok"], json!(false));
+    assert!(resp["error"].as_str().unwrap_or("").contains("bad request"));
 }
