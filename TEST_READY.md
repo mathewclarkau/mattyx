@@ -26,48 +26,48 @@ The E2E test suite implements a 4-tier systematic verification architecture cove
 
 ## 2. Test Execution Commands
 
-All commands strictly follow the pinned repository toolchain (Rust 1.97.0).
+All commands strictly follow the pinned repository toolchain (Rust 1.98.0).
 
 ### Run the Complete E2E Suite (All 60 Tests)
 ```bash
-cd mux && cargo +1.97 test -p mux-tui --test e2e_requirements -- --test-threads=1
+cd mux && cargo +1.98 test -p mux-tui --test e2e_requirements -- --test-threads=1
 ```
 
 ### Run Tests Per Milestone / Feature
 
 #### Feature R1 (WASM Plugin Multi-Call Execution)
 ```bash
-cd mux && cargo +1.97 test -p mux-tui --test e2e_requirements test_r1
+cd mux && cargo +1.98 test -p mux-tui --test e2e_requirements test_r1
 ```
 
 #### Feature R2 (Pane Zoom Toggle)
 ```bash
-cd mux && cargo +1.97 test -p mux-tui --test e2e_requirements test_r2
+cd mux && cargo +1.98 test -p mux-tui --test e2e_requirements test_r2
 ```
 
 #### Feature R3 (Screen Text Synchronization `wait-for`)
 ```bash
-cd mux && cargo +1.97 test -p mux-tui --test e2e_requirements test_r3
+cd mux && cargo +1.98 test -p mux-tui --test e2e_requirements test_r3
 ```
 
 #### Feature R4 (Direct Process Spawning `run`)
 ```bash
-cd mux && cargo +1.97 test -p mux-tui --test e2e_requirements test_r4
+cd mux && cargo +1.98 test -p mux-tui --test e2e_requirements test_r4
 ```
 
 #### Feature R5 (PR CI Hardening)
 ```bash
-cd mux && cargo +1.97 test -p mux-tui --test e2e_requirements test_r5
+cd mux && cargo +1.98 test -p mux-tui --test e2e_requirements test_r5
 ```
 
 #### Tier 3 (Pairwise Cross-Feature Interactions)
 ```bash
-cd mux && cargo +1.97 test -p mux-tui --test e2e_requirements test_tier3
+cd mux && cargo +1.98 test -p mux-tui --test e2e_requirements test_tier3
 ```
 
 #### Tier 4 (Real-World Application Scenarios)
 ```bash
-cd mux && cargo +1.97 test -p mux-tui --test e2e_requirements test_tier4
+cd mux && cargo +1.98 test -p mux-tui --test e2e_requirements test_tier4
 ```
 
 ---
@@ -124,13 +124,13 @@ cd mux && cargo +1.97 test -p mux-tui --test e2e_requirements test_tier4
 
 ### R5: PR CI Pipeline Hardening
 - `test_r5_t1_ci_workflow_file_exists_and_readable`: Workflow file `.github/workflows/pr-build.yml` exists and readable.
-- `test_r5_t1_ci_matrix_runs_mux_core_tests`: Workflow includes `cargo +1.97 test -p mux-core`.
+- `test_r5_t1_ci_matrix_runs_mux_core_tests`: Workflow includes `cargo +1.98 test -p mux-core`.
 - `test_r5_t1_ci_workflow_installs_go`: Workflow includes `actions/setup-go@v5`.
 - `test_r5_t1_ci_workflow_runs_go_daemon_tests`: Workflow includes `go test ./...`.
 - `test_r5_t1_ci_workflow_guards_go_tests_non_windows`: Go test step guarded by `runner.os != 'Windows'`.
 - `test_r5_t2_ci_mux_core_working_directory_is_mux`: `working-directory: mux` set for `mux-core` tests.
 - `test_r5_t2_ci_go_working_directory_is_daemon_remote`: `working-directory: daemon/remote` set for Go tests.
-- `test_r5_t2_ci_rust_toolchain_pinned_to_1_97`: Toolchain pinned to Rust 1.97.0 per AGENTS.md.
+- `test_r5_t2_ci_rust_toolchain_pinned_to_1_97`: Toolchain pinned to Rust 1.98.0 per AGENTS.md.
 - `test_r5_t2_ci_go_version_source_configuration`: Go version sourced from `daemon/remote/go.mod`.
 - `test_r5_t2_ci_matrix_runner_operating_systems`: Matrix targets Ubuntu, macOS, and Windows runners.
 

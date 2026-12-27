@@ -15,7 +15,7 @@
 
 ## Build
 
-Builds require only a Rust toolchain (1.97+) — no Zig, C/C++ compiler, or git submodules:
+Builds require only a Rust toolchain (1.98+) — no Zig, C/C++ compiler, or git submodules:
 
 ```bash
 cd mux

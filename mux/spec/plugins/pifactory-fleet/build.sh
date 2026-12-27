@@ -6,7 +6,7 @@
 # place.
 #
 # Requires:
-#   - cargo (1.75+; tested against the mattyx toolchain pin of 1.97)
+#   - cargo (1.75+; tested against the mattyx toolchain pin of 1.98)
 #   - the `wasm32-unknown-unknown` rustup target
 #     (`rustup target add wasm32-unknown-unknown`)
 #

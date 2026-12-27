@@ -54,27 +54,27 @@ jobs:
           submodules: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@f08ac54821369508305fcb9e0121ec6e30ae9ada # 1.97.0
+        uses: dtolnay/rust-toolchain@6b67682f6259948ffbad00982e0dcbec59609d61 # 1.98.0
 
       - name: Cargo check (mux-tui)
         working-directory: mux
-        run: cargo +1.97 check -p mux-tui
+        run: cargo +1.98 check -p mux-tui
 
       - name: Cargo test (mux-tui)
         working-directory: mux
         env:
           TMPDIR: /tmp
-        run: cargo +1.97 test -p mux-tui
+        run: cargo +1.98 test -p mux-tui
 
       - name: Cargo test (mux-core)
         working-directory: mux
         env:
           TMPDIR: /tmp
-        run: cargo +1.97 test -p mux-core
+        run: cargo +1.98 test -p mux-core
 
       - name: Windows parity tests (streaming diagnostics)
         working-directory: mux
-        run: cargo +1.97 test -p mux-tui --test windows_parity -- --nocapture --test-threads=1
+        run: cargo +1.98 test -p mux-tui --test windows_parity -- --nocapture --test-threads=1
 
   # Alarm / resolution. One open tracking issue at a time, keyed by the
   # "[windows-drift-probe]" title prefix: failure comments on it (or
