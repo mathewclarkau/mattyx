@@ -6,14 +6,14 @@ This file is for AI coding agents (Claude Code, Codex, Pi, Aider, Antigravity) *
 
 | Tool | Version | Why |
 |------|---------|-----|
-| **rust** | **1.97.0** | The CI-tested version in `pr-build.yml` and `release.yml`. Bumping the pin requires a dedicated toolchain-bump PR; do not bump without a corresponding toolchain bump PR. Use `dtolnay/rust-toolchain@1.97.0` (or `rustup toolchain install 1.97.0 && cargo +1.97.0 …`). |
+| **rust** | **1.98.0** | The CI-tested version in `pr-build.yml` and `release.yml`. Bumping the pin requires a dedicated toolchain-bump PR; do not bump without a corresponding toolchain bump PR. Use `dtolnay/rust-toolchain@1.98.0` (or `rustup toolchain install 1.98.0 && cargo +1.98.0 …`). |
 
 `mattyx` is pure Rust (`mux-vt`, `#![forbid(unsafe_code)]`, backed by `alacritty_terminal` + `vte`, issue #242). Neither Zig, `bindgen`, `clang`/`libclang`, nor any git submodules are required to build or test `mtyx`.
 
 ## First build
 
 ```bash
-# Option A: convenience release build (routes through `cargo +1.97` when rustup is present)
+# Option A: convenience release build (routes through `cargo +1.98` when rustup is present)
 ./scripts/bootstrap.sh
 
 # Option B: standard cargo workflow directly in mux/
@@ -23,7 +23,7 @@ cd mux && cargo build
 ## Cargo / repo conventions
 
 - Workspace is under `mux/` (`mux/Cargo.toml`). Run `cargo` from there, not from the repo root.
-- `Cargo.lock` version is **3** (current cargo 1.97+ still emits v3 by default; v4 is opt-in via `package.resolver = "3"` or `[cargo-new] version = "4"`). Don't bump it.
+- `Cargo.lock` version is **3** (current cargo 1.98+ still emits v3 by default; v4 is opt-in via `package.resolver = "3"` or `[cargo-new] version = "4"`). Don't bump it.
 
 ### Versioning (issue #71) — do NOT bump a version by hand
 
@@ -70,4 +70,4 @@ The binary subcommands `antigravity`, `codex`, `grok`, `pi`, `aider` (and the ex
 
 - The hook-file duplication noted above is the highest-priority refactor.
 - The `claude_hook.rs` `map_or(true, ...)` rewrite (PR #1) will trip `clippy::unnecessary_map_or` and `clippy::manual_is_multiple_of` under Rust 1.96+ — the `// allow(clippy::unnecessary_map_or)` workaround is fine for now, but a cleaner alternative is `.is_some_and(|list| !list.is_empty())` which works on Rust 1.75.
-- PRs are auto-gated by `.github/workflows/pr-build.yml` (pinned to Rust 1.97.0; runs `cargo check -p mux-tui`, `cargo test -p mux-vt`, `cargo test -p mux-tui`, and `cargo test -p mux-core` across Linux x86_64/aarch64, macOS aarch64, and Windows x86_64). Tag-push releases remain owned by `.github/workflows/release.yml`.
+- PRs are auto-gated by `.github/workflows/pr-build.yml` (pinned to Rust 1.98.0; runs `cargo check -p mux-tui`, `cargo test -p mux-vt`, `cargo test -p mux-tui`, and `cargo test -p mux-core` across Linux x86_64/aarch64, macOS aarch64, and Windows x86_64). Tag-push releases remain owned by `.github/workflows/release.yml`.

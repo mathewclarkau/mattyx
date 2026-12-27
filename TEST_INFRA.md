@@ -14,7 +14,7 @@
 | 5 | R5: PR CI Pipeline Hardening | ORIGINAL_REQUEST § R5 | 5 | 5 | ✓ |
 
 ## Test Architecture
-- **Test Harness**: `cargo +1.97 test -p mux-tui --test cli` for CLI verbs and E2E multiplexer flows.
+- **Test Harness**: `cargo +1.98 test -p mux-tui --test cli` for CLI verbs and E2E multiplexer flows.
 - **Unit Suites**:
   - `mux-tui`: `plugin_host` multi-call unit and integration tests.
   - `mux-core`: `layout` zoom calculation tests, `model` screen zoom state tests, `server` IPC command tests.

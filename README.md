@@ -116,7 +116,7 @@ mtyx update --check   # check for a newer release without downloading
 
 #### Prerequisites
 
-- **Rust** (stable 1.97+, via [rustup](https://rustup.rs) or your distro) — builds the entire pure-Rust workspace (`mux-vt`, `mux-core`, `mux-cdp`, `mux-tui`). Neither Zig, `clang`/`libclang`, nor any git submodules are required.
+- **Rust** (stable 1.98+, via [rustup](https://rustup.rs) or your distro) — builds the entire pure-Rust workspace (`mux-vt`, `mux-core`, `mux-cdp`, `mux-tui`). Neither Zig, `clang`/`libclang`, nor any git submodules are required.
 - **Go** is only needed for [remote/SSH workspaces](./mux/docs/getting-started.md#remote-ssh-workspaces) — `mtyx
   ssh <host>` shells out to `go build` on first connection to a given host, to cross-compile the vendored
   `mtyxd-remote` daemon for that host's OS/arch. Everything else builds and runs without Go installed.
