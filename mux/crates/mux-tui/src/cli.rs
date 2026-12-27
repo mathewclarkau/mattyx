@@ -1164,7 +1164,7 @@ fn remote_verb_argv(args: &CliArgs) -> Vec<String> {
     argv
 }
 
-fn resolve_socket(global: &GlobalArgs) -> PathBuf {
+pub(crate) fn resolve_socket(global: &GlobalArgs) -> PathBuf {
     if let Some(path) = &global.socket {
         return path.clone();
     }

@@ -575,8 +575,9 @@ mod tests {
         assert_eq!(
             names,
             vec![
-                "aider", "amp", "claude", "cline", "codex", "copilot", "cursor", "devin",
-                "droid", "gemini", "grok", "kilo", "kiro", "opencode", "pi", "qoder"
+                "aider", "amp", "antigravity", "claude", "cline", "codex", "copilot", "cursor",
+                "devin", "droid", "gemini", "grok", "hermes", "kilo", "kiro", "opencode", "pi",
+                "qoder"
             ]
         );
         for name in names {
@@ -640,6 +641,20 @@ mod tests {
         assert_eq!(detection.agent, "claude");
         assert_eq!(detection.confidence, Some(Confidence::High));
         assert!(detection.evidence.contains("pid 10"), "evidence was {:?}", detection.evidence);
+    }
+
+    #[test]
+    fn antigravity_and_hermes_processes_outrank_screen_mentions_of_other_agents() {
+        let patterns = bundled_patterns().unwrap();
+        let agy = vec![ev(42, "agy", "agy", Some(200))];
+        let det_agy = detect(&agy, "Earlier we discussed Claude Code hooks\nesc to cancel", &patterns, Confidence::Low);
+        assert_eq!(det_agy.agent, "antigravity");
+        assert_eq!(det_agy.confidence, Some(Confidence::High));
+
+        let hermes = vec![ev(43, "hermes", "hermes", Some(200))];
+        let det_hermes = detect(&hermes, "❯ let's fix the cron jobs\n ☤ gemini-helium", &patterns, Confidence::Low);
+        assert_eq!(det_hermes.agent, "hermes");
+        assert_eq!(det_hermes.confidence, Some(Confidence::High));
     }
 
     /// T4 (AC5 tie-break): two live agent processes → the most recently

@@ -105,11 +105,10 @@ const fn any(signal: StateSignal, pattern: &'static str) -> StateMarker {
 /// unknown string degrades to Idle/Unknown, which is the safe direction.
 static MARKERS: &[StateMarker] = &[
     // -------- Claude Code --------------------------------------------
-    // Confirmation dialogs (`❯ 1. Yes` select + footer). Both current
-    // and older footers are listed; the select cursor glyph is the
-    // strongest single signal.
+    // Confirmation dialogs (`❯ 1. Yes` select + footer). Bare "Esc to cancel"
+    // is deliberately NOT listed on its own because several TUI agents use
+    // `esc to cancel` as their normal *working* footer.
     m("claude", StateSignal::Blocked, "Enter to confirm"),
-    m("claude", StateSignal::Blocked, "Esc to cancel"),
     m("claude", StateSignal::Blocked, "Do you want to proceed?"),
     m("claude", StateSignal::Blocked, "Do you want to make this edit?"),
     m("claude", StateSignal::Blocked, "❯ 1. Yes"),
@@ -129,13 +128,32 @@ static MARKERS: &[StateMarker] = &[
     m("claude", StateSignal::Idle, "│ > "),
     m("claude", StateSignal::Idle, "> Try \""),
     m("claude", StateSignal::Idle, "? for shortcuts"),
+    // -------- Antigravity CLI (`agy`) --------------------------------
+    // Antigravity prints lowercase `esc to cancel` in its footer while
+    // actively running tools/thinking; that is `Working`, never `Blocked`.
+    m("antigravity", StateSignal::Blocked, "Enter to confirm"),
+    m("antigravity", StateSignal::Blocked, "Do you want to proceed?"),
+    m("antigravity", StateSignal::Blocked, "Allow this tool"),
+    ci("antigravity", StateSignal::Working, "esc to cancel"),
+    ci("antigravity", StateSignal::Working, "esc to interrupt"),
+    m("antigravity", StateSignal::Working, "Running command..."),
+    m("antigravity", StateSignal::Working, "Running command…"),
+    m("antigravity", StateSignal::Working, "Thinking…"),
+    m("antigravity", StateSignal::Idle, "\n> "),
+    // -------- Hermes -------------------------------------------------
+    m("hermes", StateSignal::Blocked, "Enter to confirm"),
+    m("hermes", StateSignal::Blocked, "Do you want to proceed?"),
+    m("hermes", StateSignal::Blocked, "Allow command?"),
+    ci("hermes", StateSignal::Working, "esc to interrupt"),
+    m("hermes", StateSignal::Working, "Thinking…"),
+    m("hermes", StateSignal::Working, "Working…"),
+    m("hermes", StateSignal::Idle, "❯ "),
     // -------- Pi ------------------------------------------------------
     // The interactive TUI's `pi> ` prompt at rest is IDLE, never
     // blocked (the issue calls this out explicitly). Only an explicit
     // confirmation dialog counts as blocked.
     m("pi", StateSignal::Idle, "pi> "),
     m("pi", StateSignal::Blocked, "Enter to confirm"),
-    m("pi", StateSignal::Blocked, "Esc to cancel"),
     m("pi", StateSignal::Blocked, "❯ Yes"),
     m("pi", StateSignal::Blocked, "Allow this"),
     m("pi", StateSignal::Blocked, "Do you want to proceed?"),
@@ -160,7 +178,6 @@ static MARKERS: &[StateMarker] = &[
     m("grok", StateSignal::Blocked, "Do you want to allow"),
     m("grok", StateSignal::Blocked, "❯ Yes"),
     m("grok", StateSignal::Blocked, "Enter to confirm"),
-    m("grok", StateSignal::Blocked, "Esc to cancel"),
     ci("grok", StateSignal::Blocked, "permission"),
     ci("grok", StateSignal::Working, "esc to interrupt"),
     m("grok", StateSignal::Working, "Thinking…"),
@@ -172,7 +189,6 @@ static MARKERS: &[StateMarker] = &[
     ci("cursor", StateSignal::Working, "esc to interrupt"),
     ci("aider", StateSignal::Working, "esc to interrupt"),
     m("aider", StateSignal::Blocked, "Enter to confirm"),
-    m("aider", StateSignal::Blocked, "Esc to cancel"),
     // -------- generic / unknown pane ----------------------------------
     // A plain shell must NEVER be blocked. Shell resting prompts are
     // idle; absence of evidence is unknown. There is deliberately no
@@ -187,11 +203,10 @@ static MARKERS: &[StateMarker] = &[
     // wording is agent-agnostic and unambiguous, but an unidentified
     // pane (a plain shell) must never be classified blocked from screen
     // text alone, so `None` here means "any bucket except generic".
-    // Claude/Codex/Pi each also list the wording explicitly, so this
-    // row is belt-and-braces for agent names we do not enumerate.
+    // Bare "Esc to cancel" is intentionally excluded (working footers
+    // use `esc to cancel`); require "Enter to confirm".
     any(StateSignal::Blocked, "Enter to confirm · Esc to cancel"),
     any(StateSignal::Blocked, "Enter to confirm"),
-    any(StateSignal::Blocked, "Esc to cancel"),
 ];
 
 /// The agent bucket a name belongs to. Unknown / empty names map to
@@ -217,11 +232,32 @@ pub fn classify_agent_state(agent: &str, screen: &str) -> AgentState {
     classify_signal(agent, screen).to_state()
 }
 
+/// Number of trailing non-empty screen lines inspected for live state
+/// markers. Confirmation dialogs, spinners, and prompts render at the bottom
+/// of the viewport; restricting classification to the active tail prevents
+/// historical conversation output quoting phrases like `"Enter to confirm"`
+/// from triggering false-positive `Blocked` states.
+const ACTIVE_TAIL_LINES: usize = 15;
+
+fn active_tail(screen: &str) -> String {
+    let non_empty: Vec<&str> = screen.lines().filter(|l| !l.trim().is_empty()).collect();
+    let start = non_empty.len().saturating_sub(ACTIVE_TAIL_LINES);
+    let mut joined = non_empty[start..].join("\n");
+    if !joined.is_empty() {
+        joined.insert(0, '\n');
+    }
+    joined
+}
+
 /// The same classification, exposing the [`StateSignal`] so callers can
 /// apply the "only lower to blocked/working" policy via
 /// [`is_actionable`] without re-deriving it from the state.
 pub fn classify_signal(agent: &str, screen: &str) -> StateSignal {
     if screen.is_empty() {
+        return StateSignal::Unknown;
+    }
+    let tail = active_tail(screen);
+    if tail.is_empty() {
         return StateSignal::Unknown;
     }
     let bucket = bucket(agent);
@@ -236,7 +272,7 @@ pub fn classify_signal(agent: &str, screen: &str) -> StateSignal {
         } else if bucket == "generic" {
             continue;
         }
-        if text_matches(screen, marker.pattern, marker.case_insensitive)
+        if text_matches(&tail, marker.pattern, marker.case_insensitive)
             && marker.signal.rank() > best.rank()
         {
             best = marker.signal;
@@ -291,8 +327,45 @@ mod tests {
 
     #[test]
     fn empty_screen_is_unknown_for_every_agent() {
-        for agent in ["claude", "pi", "codex", "grok", "generic", "unknown", ""] {
+        for agent in ["claude", "pi", "codex", "grok", "antigravity", "hermes", "generic", "unknown", ""] {
             assert_eq!(classify_agent_state(agent, ""), AgentState::Unknown, "agent {agent:?}");
         }
+    }
+
+    #[test]
+    fn antigravity_esc_to_cancel_footer_is_working_not_blocked() {
+        let screen = "\
+● Ran (cargo test)
+⣯ Running command...
+──────────────────────────
+> 
+──────────────────────────
+esc to cancel";
+        assert_eq!(classify_agent_state("antigravity", screen), AgentState::Working);
+        // Even if misclassified as claude, bare lowercase `esc to cancel`
+        // must NOT trigger Blocked.
+        assert_ne!(classify_agent_state("claude", screen), AgentState::Blocked);
+    }
+
+    #[test]
+    fn hermes_at_prompt_is_idle_not_blocked() {
+        let screen = "\
+─ 41.2s · ran 3 commands · called 2 tools · 9:32 AM
+──────────────────────────
+❯ let's fix the two failing cron jobs
+──────────────────────────
+ ☤ gemini-helium · ~35.2K/1M";
+        assert_eq!(classify_agent_state("hermes", screen), AgentState::Idle);
+    }
+
+    #[test]
+    fn historical_confirmation_quote_above_active_tail_does_not_block() {
+        let mut lines = vec!["Discussion: earlier we saw Enter to confirm · Esc to cancel".to_string()];
+        for i in 0..20 {
+            lines.push(format!("normal conversation output line {i}"));
+        }
+        lines.push("│ > ".to_string());
+        let screen = lines.join("\n");
+        assert_eq!(classify_agent_state("claude", &screen), AgentState::Idle);
     }
 }

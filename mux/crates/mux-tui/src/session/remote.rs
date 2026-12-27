@@ -1,7 +1,7 @@
 //! Remote session client: JSON-lines control socket plus locally
 //! mirrored surface terminals (VT replay + live stream).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -19,6 +19,7 @@ use mux_vt::{Callbacks, RenderState, Terminal};
 use serde_json::{json, Value};
 
 use super::tree::{parse_tree, TreeView};
+use super::NotificationItem;
 
 /// Issue #88 bumped the protocol to 7 (input-ACK capability for
 /// confirmed `send`); the attach client itself does not use confirmed
@@ -176,11 +177,44 @@ impl RemoteSurface {
     }
 }
 
+#[derive(Default)]
+struct PendingRequests {
+    map: HashMap<u64, Sender<Value>>,
+    order: VecDeque<u64>,
+}
+
+impl PendingRequests {
+    fn insert(&mut self, id: u64, tx: Sender<Value>) {
+        self.map.insert(id, tx);
+        self.order.push_back(id);
+    }
+
+    fn remove(&mut self, id: u64) -> Option<Sender<Value>> {
+        let tx = self.map.remove(&id);
+        if tx.is_some() {
+            self.order.retain(|queued| *queued != id);
+        }
+        tx
+    }
+
+    /// Pop the oldest still-waiting request when an older daemon rejects an
+    /// unknown/malformed command with `"id": null` (`id` omitted).
+    fn pop_oldest(&mut self) -> Option<Sender<Value>> {
+        while let Some(id) = self.order.pop_front() {
+            if let Some(tx) = self.map.remove(&id) {
+                return Some(tx);
+            }
+        }
+        None
+    }
+}
+
 pub struct RemoteSession {
     socket: std::path::PathBuf,
     writer: Mutex<Box<dyn transport::Stream>>,
-    pending: Mutex<HashMap<u64, Sender<Value>>>,
+    pending: Mutex<PendingRequests>,
     next_id: AtomicU64,
+    supports_list_notifications: AtomicBool,
     surfaces: Mutex<HashMap<SurfaceId, Arc<RemoteSurface>>>,
     tree: Mutex<TreeView>,
     tree_stale: AtomicBool,
@@ -197,8 +231,9 @@ impl RemoteSession {
         let session = Arc::new(RemoteSession {
             socket: path.to_path_buf(),
             writer: Mutex::new(stream),
-            pending: Mutex::new(HashMap::new()),
+            pending: Mutex::new(PendingRequests::default()),
             next_id: AtomicU64::new(1),
+            supports_list_notifications: AtomicBool::new(true),
             surfaces: Mutex::new(HashMap::new()),
             tree: Mutex::new(TreeView::default()),
             tree_stale: AtomicBool::new(true),
@@ -230,6 +265,16 @@ impl RemoteSession {
         if protocol != SUPPORTED_PROTOCOL_VERSION {
             anyhow::bail!("{}", protocol_mismatch_error(protocol));
         }
+        // Older protocol-9 daemons (e.g. v1.5.0) advertise `capabilities`
+        // without `list-notifications`. Gate on it up front so attach never
+        // sends an unsupported RPC. When `capabilities` is absent altogether
+        // (minimal mock servers), optimistically try once and latch off on
+        // error.
+        if let Some(caps) = ident.get("capabilities").and_then(Value::as_object) {
+            let has_list_notifications =
+                caps.get("list-notifications").and_then(Value::as_bool).unwrap_or(false);
+            session.supports_list_notifications.store(has_list_notifications, Ordering::Release);
+        }
         session.request(json!({"cmd": "subscribe"}))?;
         Ok(session)
     }
@@ -258,9 +303,18 @@ impl RemoteSession {
         let surface_id = || value.get("surface").and_then(|v| v.as_u64());
         match value.get("event").and_then(|v| v.as_str()) {
             None => {
-                // Response: route to the waiting request.
-                let Some(id) = value.get("id").and_then(|v| v.as_u64()) else { return };
-                if let Some(tx) = self.pending.lock().unwrap().remove(&id) {
+                // Response: route to the waiting request. Older daemons omit
+                // `"id"` on deserialization errors (e.g. unknown verb); wake
+                // the oldest in-flight caller immediately instead of making
+                // `request()` stall for the 10-second timeout.
+                let tx = if let Some(id) = value.get("id").and_then(|v| v.as_u64()) {
+                    self.pending.lock().unwrap().remove(id)
+                } else if value.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+                    self.pending.lock().unwrap().pop_oldest()
+                } else {
+                    None
+                };
+                if let Some(tx) = tx {
                     let _ = tx.send(value);
                 }
             }
@@ -481,7 +535,7 @@ impl RemoteSession {
         let (tx, rx) = channel();
         self.pending.lock().unwrap().insert(id, tx);
         if let Err(err) = self.writer.lock().unwrap().write_all(&line) {
-            self.pending.lock().unwrap().remove(&id);
+            self.pending.lock().unwrap().remove(id);
             return Err(err.into());
         }
 
@@ -491,7 +545,7 @@ impl RemoteSession {
                 // Drop the pending entry so a half-open session does not
                 // accumulate abandoned senders (and a late response is
                 // not delivered to a receiver nobody holds).
-                self.pending.lock().unwrap().remove(&id);
+                self.pending.lock().unwrap().remove(id);
                 anyhow::bail!("session did not respond")
             }
         };
@@ -536,10 +590,16 @@ impl RemoteSession {
         true
     }
 
-    /// Mirror for a surface, attaching on first use. When a size is
-    /// provided, the caller's immediately following `resize` sends the
-    /// server resize after the attach tap is installed, so the resize
-    /// marker and any shell WINCH redraw bytes stay ordered in-stream.
+    /// Return an already-attached mirror for `id` without triggering a new
+    /// `attach-surface` RPC.
+    pub fn existing_surface(&self, id: SurfaceId) -> Option<Arc<RemoteSurface>> {
+        self.surfaces.lock().unwrap().get(&id).cloned()
+    }
+
+    /// Mirror for a surface, attaching on first use. When a size is provided,
+    /// resize the server surface BEFORE installing the attach tap so the
+    /// initial `vt-state` arrives at final geometry in one replay instead of
+    /// paying for two full scrollback replays on reconnect.
     pub fn ensure_surface(
         self: &Arc<Self>,
         id: SurfaceId,
@@ -552,7 +612,8 @@ impl RemoteSession {
             let tree = self.tree.lock().unwrap();
             (tree.surface_kind(id), browser_source_from_tree(&tree, id))
         };
-        let (cols, rows) = size.unwrap_or((80, 24));
+        let requested_size = size.map(|(c, r)| (c.max(1), r.max(1)));
+        let (cols, rows) = requested_size.unwrap_or((80, 24));
         let term = Terminal::new(cols, rows, 10_000, Callbacks::default()).ok()?;
         let surface = Arc::new(RemoteSurface {
             id,
@@ -564,8 +625,21 @@ impl RemoteSession {
             browser: Mutex::new(RemoteBrowserState::default()),
         });
         surface.update_browser_source(source);
+        if let Some((req_cols, req_rows)) = requested_size {
+            if self
+                .request(json!({
+                    "cmd": "resize-surface",
+                    "surface": id,
+                    "cols": req_cols,
+                    "rows": req_rows,
+                }))
+                .is_ok()
+            {
+                surface.set_asserted_size((req_cols, req_rows));
+            }
+        }
         self.surfaces.lock().unwrap().insert(id, surface.clone());
-        // The vt-state event that follows fills the mirror.
+        // The vt-state event that follows fills the mirror at final geometry.
         if self.request(json!({"cmd": "attach-surface", "surface": id})).is_err() {
             self.surfaces.lock().unwrap().remove(&id);
             return None;
@@ -600,6 +674,50 @@ impl RemoteSession {
             surface.update_browser_source(browser_source_from_tree(&tree, id));
         }
         Ok(tree)
+    }
+
+    /// Issue `list-notifications` over the control socket, returning an empty
+    /// list immediately if the daemon does not advertise the capability or
+    /// rejects the command.
+    pub fn list_notifications(&self, unread_only: bool) -> Vec<NotificationItem> {
+        if !self.supports_list_notifications.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        match self.request(json!({
+            "cmd": "list-notifications",
+            "client": Value::Null,
+            "surface": Value::Null,
+            "unread_only": unread_only,
+        })) {
+            Ok(data) => parse_notifications(&data),
+            Err(err) => {
+                let msg = err.to_string();
+                if msg.contains("unknown variant")
+                    || msg.contains("unknown command")
+                    || msg.contains("bad request")
+                {
+                    self.supports_list_notifications.store(false, Ordering::Release);
+                }
+                Vec::new()
+            }
+        }
+    }
+
+    pub fn ack_notification(&self, surface: Option<SurfaceId>, notification_id: Option<u64>) {
+        let _ = self.request(json!({
+            "cmd": "notify-ack",
+            "surface": surface,
+            "notification_id": notification_id,
+        }));
+    }
+
+    pub fn clear_done_state(&self, surface: SurfaceId) {
+        let _ = self.request(json!({
+            "cmd": "report-agent",
+            "surface": surface,
+            "state": "idle",
+            "source": "socket",
+        }));
     }
 }
 
@@ -685,6 +803,27 @@ fn write_bytes_request(surface: SurfaceId, encoded: &str) -> Value {
 
 fn hex_color(color: Rgb) -> String {
     format!("#{:02x}{:02x}{:02x}", color.r, color.g, color.b)
+}
+
+pub(crate) fn parse_notifications(data: &Value) -> Vec<NotificationItem> {
+    let Some(items) = data.get("notifications").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out: Vec<NotificationItem> = items
+        .iter()
+        .filter_map(|item| {
+            Some(NotificationItem {
+                id: item.get("id")?.as_u64()?,
+                surface: item.get("surface")?.as_u64()?,
+                title: item.get("title").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+                body: item.get("body").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+                timestamp_ms: item.get("timestamp_ms").and_then(|v| v.as_u64()).unwrap_or(0),
+                unread: item.get("unread").and_then(|v| v.as_bool()).unwrap_or(true),
+            })
+        })
+        .collect();
+    out.sort_by_key(|item| item.id);
+    out
 }
 
 fn parse_browser_frame(value: &Value) -> Option<RemoteBrowserFrame> {
@@ -915,5 +1054,266 @@ mod tests {
         assert!(msg.contains("protocol 10"), "got: {msg}");
         assert!(msg.contains("requires protocol 9"), "got: {msg}");
         assert!(msg.contains("client is older"), "got: {msg}");
+    }
+
+    #[test]
+    fn parse_notifications_reads_wire_shape_ordered_by_id() {
+        let data = json!({
+            "notifications": [
+                {
+                    "id": 5,
+                    "surface": 2,
+                    "title": "Agent",
+                    "body": "Second",
+                    "timestamp_ms": 200,
+                    "unread": true
+                },
+                {
+                    "id": 2,
+                    "surface": 1,
+                    "title": "Build",
+                    "body": "First",
+                    "timestamp_ms": 100,
+                    "unread": false
+                }
+            ]
+        });
+        let items = parse_notifications(&data);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].id, 2);
+        assert_eq!(items[0].surface, 1);
+        assert_eq!(items[0].title, "Build");
+        assert_eq!(items[0].body, "First");
+        assert_eq!(items[0].timestamp_ms, 100);
+        assert!(!items[0].unread);
+        assert_eq!(items[1].id, 5);
+        assert!(items[1].unread);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_list_notifications_parses_reply_and_falls_back_on_unknown_cmd() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        static NEXT_SOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = NEXT_SOCK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "mtyx-notify-rpc-test-{}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("mux.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let reader = BufReader::new(stream.try_clone().unwrap());
+            let mut list_calls = 0usize;
+            for line in reader.lines() {
+                let Ok(line) = line else { break };
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let id = req["id"].as_u64().unwrap_or(1);
+                let reply = match req["cmd"].as_str() {
+                    Some("identify") => json!({
+                        "id": id,
+                        "ok": true,
+                        "data": {"app": "mtyx", "protocol": SUPPORTED_PROTOCOL_VERSION}
+                    }),
+                    Some("subscribe") | Some("notify-ack") => {
+                        json!({"id": id, "ok": true, "data": {}})
+                    }
+                    Some("list-notifications") => {
+                        list_calls += 1;
+                        if list_calls == 1 {
+                            assert_eq!(req["unread_only"], json!(true));
+                            json!({
+                                "id": id,
+                                "ok": true,
+                                "data": {
+                                    "notifications": [{
+                                        "id": 7,
+                                        "surface": 4,
+                                        "title": "Claude",
+                                        "body": "Allow bash?",
+                                        "timestamp_ms": 12345,
+                                        "unread": true
+                                    }]
+                                }
+                            })
+                        } else {
+                            json!({"id": id, "ok": false, "error": "unknown command"})
+                        }
+                    }
+                    _ => json!({"id": id, "ok": false, "error": "unexpected"}),
+                };
+                let is_last = req["cmd"].as_str() == Some("notify-ack");
+                if writeln!(stream, "{reply}").is_err() {
+                    break;
+                }
+                let _ = stream.flush();
+                if is_last {
+                    break;
+                }
+            }
+        });
+
+        let session = RemoteSession::connect(&sock).unwrap();
+        let items = session.list_notifications(true);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, 7);
+        assert_eq!(items[0].surface, 4);
+        assert_eq!(items[0].body, "Allow bash?");
+
+        // Second call simulates an older server returning unknown command.
+        let fallback = session.list_notifications(false);
+        assert!(fallback.is_empty());
+
+        session.ack_notification(Some(4), Some(7));
+        drop(session);
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_list_notifications_skips_rpc_when_capability_absent_and_handles_idless_errors() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        static NEXT_SOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = NEXT_SOCK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "mtyx-cap-idless-test-{}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("mux.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let reader = BufReader::new(stream.try_clone().unwrap());
+            for line in reader.lines() {
+                let Ok(line) = line else { break };
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let id = req["id"].as_u64().unwrap_or(1);
+                let reply = match req["cmd"].as_str() {
+                    Some("identify") => json!({
+                        "id": id,
+                        "ok": true,
+                        "data": {
+                            "app": "mtyx",
+                            "protocol": SUPPORTED_PROTOCOL_VERSION,
+                            "capabilities": { "input-ack": true }
+                        }
+                    }),
+                    Some("subscribe") => json!({"id": id, "ok": true, "data": {}}),
+                    Some("list-notifications") => {
+                        panic!("list-notifications must not be sent when capability is absent");
+                    }
+                    // Simulate an older daemon returning a deserialization error with NO `id`.
+                    Some("unknown-future-verb") => json!({
+                        "ok": false,
+                        "error": "bad request: unknown variant `unknown-future-verb`"
+                    }),
+                    _ => json!({"id": id, "ok": false, "error": "unexpected"}),
+                };
+                let is_last = req["cmd"].as_str() == Some("unknown-future-verb");
+                if writeln!(stream, "{reply}").is_err() {
+                    break;
+                }
+                let _ = stream.flush();
+                if is_last {
+                    break;
+                }
+            }
+        });
+
+        let session = RemoteSession::connect(&sock).unwrap();
+        let t0 = Instant::now();
+        assert!(session.list_notifications(true).is_empty());
+        assert!(t0.elapsed() < Duration::from_secs(1), "capability gate must return immediately");
+
+        let t1 = Instant::now();
+        let err = session.request(json!({"cmd": "unknown-future-verb"})).unwrap_err();
+        assert!(
+            t1.elapsed() < Duration::from_secs(1),
+            "id-less error must wake caller immediately, took {:?}",
+            t1.elapsed()
+        );
+        assert!(err.to_string().contains("unknown-future-verb"), "got: {err}");
+
+        drop(session);
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_surface_with_size_resizes_before_attaching() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        static NEXT_SOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = NEXT_SOCK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "mtyx-preattach-resize-{}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("mux.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let reader = BufReader::new(stream.try_clone().unwrap());
+            let mut seen_cmds = Vec::new();
+            for line in reader.lines() {
+                let Ok(line) = line else { break };
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let id = req["id"].as_u64().unwrap_or(1);
+                let cmd = req["cmd"].as_str().unwrap_or("").to_string();
+                seen_cmds.push(cmd.clone());
+                let reply = match cmd.as_str() {
+                    "identify" => json!({
+                        "id": id,
+                        "ok": true,
+                        "data": {"app": "mtyx", "protocol": SUPPORTED_PROTOCOL_VERSION}
+                    }),
+                    "subscribe" | "resize-surface" => json!({"id": id, "ok": true, "data": {}}),
+                    "attach-surface" => {
+                        let vt = json!({
+                            "event": "vt-state",
+                            "surface": 7,
+                            "cols": 100,
+                            "rows": 30,
+                            "data": "",
+                        });
+                        writeln!(stream, "{vt}").unwrap();
+                        json!({"id": id, "ok": true, "data": {}})
+                    }
+                    _ => json!({"id": id, "ok": false, "error": "unexpected"}),
+                };
+                let is_last = cmd == "attach-surface";
+                if writeln!(stream, "{reply}").is_err() {
+                    break;
+                }
+                let _ = stream.flush();
+                if is_last {
+                    break;
+                }
+            }
+            seen_cmds
+        });
+
+        let session = RemoteSession::connect(&sock).unwrap();
+        let surface = session.ensure_surface(7, Some((100, 30))).unwrap();
+        assert_eq!(surface.asserted_size(), Some((100, 30)));
+        drop(session);
+
+        let seen = server.join().unwrap();
+        assert_eq!(seen, vec!["identify", "subscribe", "resize-surface", "attach-surface"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

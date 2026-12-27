@@ -96,7 +96,7 @@ pub fn probe_kitty_graphics() -> bool {
     let mut stdout = std::io::stdout();
     let _ = write!(stdout, "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c");
     let _ = stdout.flush();
-    let bytes = read_stdin_for(Duration::from_millis(180));
+    let bytes = read_stdin_until(Duration::from_millis(180), &|buf| find_da1(buf).is_some());
     let ok = find_bytes(&bytes, b"_Gi=31;OK");
     let da = find_da1(&bytes);
     match (ok, da) {
@@ -169,7 +169,7 @@ fn query_cell_pixels() -> Option<(u16, u16)> {
     let mut stdout = std::io::stdout();
     let _ = write!(stdout, "\x1b[14t");
     let _ = stdout.flush();
-    let bytes = read_stdin_for(Duration::from_millis(120));
+    let bytes = read_stdin_until(Duration::from_millis(120), &find_window_pixels_reply);
     let response = String::from_utf8_lossy(&bytes);
     let start = response.find("\x1b[4;")?;
     let tail = &response[start + 4..];
@@ -180,21 +180,26 @@ fn query_cell_pixels() -> Option<(u16, u16)> {
     Some((((width / cols as u32).max(1)) as u16, ((height / rows as u32).max(1)) as u16))
 }
 
-fn read_stdin_for(timeout: Duration) -> Vec<u8> {
+fn find_window_pixels_reply(bytes: &[u8]) -> bool {
+    let Some(start) = find_bytes(bytes, b"\x1b[4;") else {
+        return false;
+    };
+    bytes[start + 4..].contains(&b't')
+}
+
+fn read_stdin_until(timeout: Duration, stop_when: &dyn Fn(&[u8]) -> bool) -> Vec<u8> {
     #[cfg(unix)]
     {
-        read_stdin_for_unix(timeout)
+        read_stdin_for_unix(timeout, stop_when)
     }
     #[cfg(windows)]
     {
-        // Same stop condition as the unix loop: the reply we await for
-        // graphics probing is DA1 (see find_da1).
-        crate::win_console::read_stdin_until(timeout, &|bytes| find_da1(bytes).is_some())
+        crate::win_console::read_stdin_until(timeout, stop_when)
     }
 }
 
 #[cfg(unix)]
-fn read_stdin_for_unix(timeout: Duration) -> Vec<u8> {
+fn read_stdin_for_unix(timeout: Duration, stop_when: &dyn Fn(&[u8]) -> bool) -> Vec<u8> {
     let start = Instant::now();
     let mut out = Vec::new();
     while start.elapsed() < timeout {
@@ -211,7 +216,7 @@ fn read_stdin_for_unix(timeout: Duration) -> Vec<u8> {
             break;
         }
         out.extend_from_slice(&buf[..n as usize]);
-        if find_da1(&out).is_some() {
+        if stop_when(&out) {
             break;
         }
     }
@@ -260,5 +265,13 @@ mod tests {
     fn deletes_by_image_id_quietly() {
         let bytes = String::from_utf8(delete_image(41)).unwrap();
         assert_eq!(bytes, "\x1b_Ga=d,d=i,i=42,q=2;\x1b\\");
+    }
+
+    #[test]
+    fn find_window_pixels_reply_matches_complete_csi_14t_reply_only() {
+        assert!(!find_window_pixels_reply(b""));
+        assert!(!find_window_pixels_reply(b"\x1b[4;900;1600"));
+        assert!(find_window_pixels_reply(b"\x1b[4;900;1600t"));
+        assert!(find_window_pixels_reply(b"noise\x1b[4;720;1280t"));
     }
 }

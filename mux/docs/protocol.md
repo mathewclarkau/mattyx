@@ -18,11 +18,11 @@ The client (`mtyx <verb>`) resolves the daemon socket in this order:
 
 ## identify
 
-`identify` reports the protocol version and, since protocol 7 (issue #88), a `capabilities` record for feature negotiation. The defined capabilities are `input-ack`: confirmed (receipted) `send` — see [Confirmed Input](#confirmed-input-receipted-send) — and, since protocol 8 (issue #176, additive), `osc7501`: in-band OSC 7501 agent status (see [In-band agent status](#in-band-agent-status-osc-7501)). A client wanting confirmed input must gate on `capabilities["input-ack"] == true` and refuse (structured `legacy_host_receipt_rejected` error) against a daemon lacking it, never silently downgrade. A client that wants OSC 7501 `agent-state-changed` events to parse can gate on `capabilities["osc7501"] == true`. Issue #213 adds three more additive keys: `reload-config` (the `reload-config` verb), `window-title` (`set-window-title`/`clear-window-title`) and `scroll-changed` (`scroll-changed` events on `subscribe` streams) — see [Control verbs](#control-verbs-ping-reload-config-window-title-issue-213). Issue #214 adds the additive `respawn` key: re-run a dead pane's recorded command in place — see [respawn](#respawn-issue-214).
+`identify` reports the protocol version and, since protocol 7 (issue #88), a `capabilities` record for feature negotiation. The defined capabilities are `input-ack`: confirmed (receipted) `send` — see [Confirmed Input](#confirmed-input-receipted-send) — and, since protocol 8 (issue #176, additive), `osc7501`: in-band OSC 7501 agent status (see [In-band agent status](#in-band-agent-status-osc-7501)). A client wanting confirmed input must gate on `capabilities["input-ack"] == true` and refuse (structured `legacy_host_receipt_rejected` error) against a daemon lacking it, never silently downgrade. A client that wants OSC 7501 `agent-state-changed` events to parse can gate on `capabilities["osc7501"] == true`. Issue #213 adds three more additive keys: `reload-config` (the `reload-config` verb), `window-title` (`set-window-title`/`clear-window-title`) and `scroll-changed` (`scroll-changed` events on `subscribe` streams) — see [Control verbs](#control-verbs-ping-reload-config-window-title-issue-213). Issue #214 adds the additive `respawn` key: re-run a dead pane's recorded command in place — see [respawn](#respawn-issue-214). Additive keys `list-notifications` (the `list-notifications` RPC) and `filtered-subscribe` (server-side `events`/`surfaces` filtering on `subscribe`) advertise notification listing and filtered subscriptions without a protocol bump.
 
 ```json
 {"id":1,"cmd":"identify"}
-{"id":1,"ok":true,"data":{"app":"mtyx","version":"...","protocol":9,"capabilities":{"input-ack":true,"osc7501":true,"reload-config":true,"window-title":true,"scroll-changed":true,"respawn":true},"session":"main","pid":12345,"dropped_events":0}}
+{"id":1,"ok":true,"data":{"app":"mtyx","version":"...","protocol":9,"capabilities":{"input-ack":true,"osc7501":true,"reload-config":true,"window-title":true,"scroll-changed":true,"respawn":true,"list-notifications":true,"filtered-subscribe":true},"session":"main","pid":12345,"dropped_events":0}}
 ```
 
 Since issue #195 the reply also carries `dropped_events` (additive reply key; no protocol bump): the number of events the daemon's broadcaster has dropped for stalled subscribers since it started, across every subscriber it has had. Each subscriber's queue is bounded (4096 events) and a full queue drops rather than blocks the emitter, so a client that stops reading its `subscribe` stream loses the surplus; `dropped_events` is the operator-visible total — `0` means nothing has overflowed, and it never decreases. The affected stream is told too: see [Events](#events).
@@ -58,6 +58,8 @@ Responses have this shape:
 | **Fresh-output wait (`wait-for`.`new_only`, issue #212)** | ignored — scans the full screen, stale scrollback included; its reply lacks `new_only` | Supported (`test_r3_t2_wait_for_new_only_ignores_stale_scrollback`, `test_r3_t1_wait_for_new_only_matches_fresh_output`) | Supported (additive field) |
 | **Control verbs (`ping`, `reload-config`, `set-window-title`, `clear-window-title`, `scroll-changed`)** | unknown command (verbs absent) | Supported (`ping_envelope_and_data_shape`, `reload_config_emits_reload_and_keeps_panes_and_agents_mid_session`, `scroll_surface_emits_scroll_changed_on_subscribe_stream`) | Supported (additive) |
 | **Respawn verb (`respawn`)** | unknown command (verb absent) | Supported (`respawn_dead_pane_reruns_recorded_command_in_place`) | Supported (additive; `capabilities["respawn"]`) |
+| **Notification listing (`list-notifications`)** | unknown command (verb absent) | Supported (`list_notifications_shape_and_filtering`) | Supported (additive; `capabilities["list-notifications"]`) |
+| **Filtered subscribe (`subscribe`.`events`, `subscribe`.`surfaces`)** | ignored — streams all events unfiltered | Supported (`filtered_subscribe_events_surfaces_combined_and_unfiltered`, `filtered_subscribe_applies_to_durable_notification_replay`) | Supported (additive; `capabilities["filtered-subscribe"]`) |
 <!-- PROTOCOL_COMPAT_MATRIX_END -->
 
 ## Command Contract
@@ -83,16 +85,16 @@ rename-screen            rename-workspace              set-workspace-color
 set-status               workspace-color               trigger-flash
 resize-surface           focus-pane                    zoom-pane
 select-tab               select-screen                 select-workspace
-subscribe                notify-ack                    attach-surface
-scroll-surface           report-agent                  list-agents
-detect-agent             detect-agents                 agent-pattern-add
-agent-pattern-list       agent-pattern-remove          pane-worktree-create
-pane-worktree-list       pane-worktree-remove          agent-read
-agent-send               agent-prompt                  agent-register
-wait-agent-status        wait-ready
+subscribe                notify-ack                    list-notifications
+attach-surface           scroll-surface                report-agent
+list-agents              detect-agent                  detect-agents
+agent-pattern-add        agent-pattern-list            agent-pattern-remove
+pane-worktree-create     pane-worktree-list            pane-worktree-remove
+agent-read               agent-send                    agent-prompt
+agent-register           wait-agent-status             wait-ready
 rename-session           layout-export                 layout-export-all
-layout-apply
-set-window-title         clear-window-title           respawn
+layout-apply             set-window-title              clear-window-title
+respawn
 ```
 
 Notes on the mapping between CLI verbs and socket commands:
@@ -270,6 +272,9 @@ The reply shapes below are pinned by `mux-core/tests/wire_contract.rs`:
 
 {"id":8,"cmd":"notify-ack","client":"my-client","surface":3}
 {"id":8,"ok":true,"data":{"client":"my-client","acked":[{"surface":3,"notification_id":12}],"unread":0}}
+
+{"id":9,"cmd":"list-notifications","client":"my-client","surface":3,"unread_only":true}
+{"id":9,"ok":true,"data":{"notifications":[{"id":12,"surface":3,"title":"Build failed","body":"...","timestamp_ms":1710000000000,"unread":true}]}}
 ```
 
 Note the asymmetry: `read-screen` returns only `{"text": ...}`; `agent-read`
@@ -349,11 +354,20 @@ The reply shapes of both commands are pinned by golden tests in `mux-core/tests/
 ```json
 {"id":20,"cmd":"subscribe"}
 {"id":21,"cmd":"subscribe","client":"my-client"}
+{"id":22,"cmd":"subscribe","client":"my-client","events":["agent-state-changed","notification"],"surfaces":[3,4]}
 ```
 
 Response data is `{}`. Future event lines may interleave with responses.
 
-The optional `client` string selects the durable-notification replay set (see [Durable Notifications](#durable-notifications)): on subscribe, the server first replays that client's unread durable notifications (oldest first) as `notification` events on the same line stream, strictly before any live event. Omitting `client` disables replay.
+The optional `client` string selects the durable-notification replay set (see [Durable Notifications](#durable-notifications-and-notify-ack)): on subscribe, the server first replays that client's unread durable notifications (oldest first) as `notification` events on the same line stream, strictly before any live event. Omitting `client` disables replay.
+
+The optional `events` (`array<string>`) and `surfaces` (`array<SurfaceId>`) fields filter the subscription server-side (advertised by `capabilities["filtered-subscribe"] == true`):
+
+- When `events` is present, only events whose `"event"` string is in `events` are sent.
+- When `surfaces` is present, only events belonging to a surface in `surfaces` (i.e. carrying a numeric `"surface"` field whose value is in `surfaces`) are sent; non-surface events and `flash` events with `"surface": null` are omitted.
+- When both `events` and `surfaces` are present, both predicates must match (logical AND).
+- When both are omitted, the stream is unfiltered (unchanged pre-existing behaviour).
+- The same filter applies to the initial durable-notification replay for `client` (replayed lines have `"event": "notification"` and `"surface": <id>`).
 
 Live subscribed event lines are flat objects keyed by `"event"`:
 
@@ -391,6 +405,15 @@ Durable notifications (`notification` events, issue #92) are recorded server-sid
 ```
 
 Both `surface` and `notification_id` are optional — omitting them acks everything outstanding for that client. The reply echoes the client, lists the records actually acked (`acked`, possibly empty, so "acked N" is distinguishable from "nothing to ack" without a second round-trip), and reports the remaining `unread` count. A second `subscribe` with the same `client` after `notify-ack` replays nothing.
+
+`list-notifications` (advertised by `capabilities["list-notifications"] == true`) reads the stored durable notifications without modifying read state:
+
+```json
+{"id":23,"cmd":"list-notifications","client":"my-client","surface":3,"unread_only":false}
+{"id":23,"ok":true,"data":{"notifications":[{"id":12,"surface":3,"title":"Build failed","body":"...","timestamp_ms":1710000000000,"unread":false}]}}
+```
+
+All request fields are optional: `client` defaults to `""` (matching `notify-ack`), `surface` restricts the result to one surface when present, and `unread_only` (default `false`) keeps only records with `id > last_read` for that client. Records are returned ordered by `id` ascending, each carrying an `unread` boolean computed against the client's high-water mark for that record's surface.
 
 Records and read marks belong to a surface, and a surface's are dropped when it closes — through `close-surface`, `close-pane`, `close-screen`, `close-workspace`, its child exiting, or the session shutting down (issue #217). A `subscribe` after the close replays nothing for that surface and `notify-ack` never lists its rows. The same holds for its `agent-register` name: the registration goes with the surface, so the name can be registered on a new pane at once instead of being refused `agent_name_taken`.
 
