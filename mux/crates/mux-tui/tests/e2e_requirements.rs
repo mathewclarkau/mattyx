@@ -1161,8 +1161,8 @@ fn test_r5_t1_ci_matrix_runs_mux_core_tests() {
     let ci_path = workspace_root().join(".github/workflows/pr-build.yml");
     let content = fs::read_to_string(&ci_path).unwrap();
     assert!(
-        content.contains("cargo +1.97 test -p mux-core"),
-        "CI workflow must execute cargo +1.97 test -p mux-core"
+        content.contains("cargo +1.98 test -p mux-core"),
+        "CI workflow must execute cargo +1.98 test -p mux-core"
     );
 }
 
@@ -1228,12 +1228,12 @@ fn test_r5_t2_ci_go_working_directory_is_daemon_remote() {
 }
 
 #[test]
-fn test_r5_t2_ci_rust_toolchain_pinned_to_1_97() {
+fn test_r5_t2_ci_rust_toolchain_pinned_to_1_98() {
     let ci_path = workspace_root().join(".github/workflows/pr-build.yml");
     let content = fs::read_to_string(&ci_path).unwrap();
     assert!(
-        content.contains("+1.97") || content.contains("1.97.0"),
-        "Rust toolchain must be pinned to 1.97 per AGENTS.md"
+        content.contains("+1.98") || content.contains("1.98.0"),
+        "Rust toolchain must be pinned to 1.98 per AGENTS.md"
     );
 }
 
